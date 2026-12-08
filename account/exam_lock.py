@@ -31,6 +31,8 @@ GENERAL_ALLOWED_PATHS = (
     "/api/sso",
     "/api/profile",
     "/api/submission_exists",
+    # 导航栏的未读红点；只返回数字，不含正文/链接
+    "/api/notifications/unread_count",
 )
 
 # 需要带 contest_id 且必须是本场考试的 API。

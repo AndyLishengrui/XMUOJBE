@@ -27,6 +27,8 @@ class ExamLockMiddlewareTest(APITestCase):
             real_time_rank=False,
             is_exam=True,
         )
+        # setUp 里的 client.login 可能已在考试创建前把空考试列表缓存了 10 秒
+        cache.clear()
 
     def tearDown(self):
         cache.clear()
