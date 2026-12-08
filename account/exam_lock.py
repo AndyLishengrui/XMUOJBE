@@ -72,7 +72,9 @@ def get_active_exams():
         ).order_by("end_time").only("id", "title", "end_time", "allowed_ip_ranges")
     )
     rows = [_exam_row(e) for e in exams]
-    cache.set(ACTIVE_EXAM_CACHE_KEY, rows, ACTIVE_EXAM_CACHE_SECONDS)
+    # 空结果只缓存 2 秒：考试开始/结束后尽快切换状态，又不至于每个请求都查库
+    cache.set(ACTIVE_EXAM_CACHE_KEY, rows,
+              ACTIVE_EXAM_CACHE_SECONDS if rows else 2)
     return rows
 
 
@@ -163,10 +165,6 @@ def _contest_id_of(request, path):
         return None
 
 
-def _match_prefix(path, prefixes):
-    return any(path == p or path.startswith(p + "/") for p in prefixes)
-
-
 def allowed_for_locked_user(request):
     """锁定的已登录用户是否放行当前请求。"""
     path = request.path_info.rstrip("/")
@@ -179,19 +177,17 @@ def allowed_for_locked_user(request):
         cid = _contest_id_of(request, path)
         return cid in active_ids
 
-    if _match_prefix(path, EXAM_SCOPED_PATHS):
+    if path in EXAM_SCOPED_PATHS:
         # 只查看我们自己的提交详情：本场考试之外的在 SubmissionAPI.get 里再拦截
         if path == "/api/submission" and request.method == "GET":
             return True
         cid = _contest_id_of(request, path)
         return cid in active_ids
 
-    if _match_prefix(path, GENERAL_ALLOWED_PATHS):
-        return True
-    return False
+    return path in GENERAL_ALLOWED_PATHS
 
 
 def allowed_for_anonymous(request):
     """匿名请求是否放行（只放登录/站点配置等，不放开任何题库/提交数据）。"""
     path = request.path_info.rstrip("/")
-    return _match_prefix(path, GENERAL_ALLOWED_PATHS)
+    return path in GENERAL_ALLOWED_PATHS

@@ -3,6 +3,7 @@ from datetime import timedelta
 from django.core.cache import cache
 from django.utils.timezone import now
 
+from account.exam_lock import ACTIVE_EXAM_CACHE_KEY
 from utils.api.tests import APITestCase
 from utils.constants import ContestRuleType
 from contest.models import Contest
@@ -10,7 +11,7 @@ from contest.models import Contest
 
 class ExamLockMiddlewareTest(APITestCase):
     def setUp(self):
-        cache.clear()
+        cache.delete(ACTIVE_EXAM_CACHE_KEY)
         self.regular = self.create_user("student_lock", "student_lock_123")
         self.client.logout()
         self.admin = self.create_admin("admin_lock", "admin_lock_123", login=False)
@@ -27,15 +28,17 @@ class ExamLockMiddlewareTest(APITestCase):
             real_time_rank=False,
             is_exam=True,
         )
-        # setUp 里的 client.login 可能已在考试创建前把空考试列表缓存了 10 秒
-        cache.clear()
+        # setUp 里的 client.login 可能已在考试创建前把空考试列表缓存了
+        cache.delete(ACTIVE_EXAM_CACHE_KEY)
 
     def tearDown(self):
-        cache.clear()
+        cache.delete(ACTIVE_EXAM_CACHE_KEY)
 
     def _as_student(self):
         self.client.logout()
         self.client.login(username="student_lock", password="student_lock_123")
+        # 只清考试缓存键；不要 cache.clear()（会把 session 缓存一起清掉导致登出）
+        cache.delete(ACTIVE_EXAM_CACHE_KEY)
 
     def test_student_blocked_from_global_submission_list(self):
         self._as_student()
@@ -65,8 +68,15 @@ class ExamLockMiddlewareTest(APITestCase):
             rule_type=ContestRuleType.ACM, password="", allowed_ip_ranges=[],
             visible=True, real_time_rank=False, is_exam=False,
         )
+        from account.exam_lock import get_active_exam_ids, get_active_exams
+        qs = Contest.objects.filter(is_exam=True, visible=True,
+                                    start_time__lte=now(), end_time__gte=now())
+        self.assertEqual(qs.count(), 1, msg="qs=%r exam=%r" % (list(qs.values()), self.exam.id))
+        self.assertEqual(len(get_active_exams()), 1, msg="active=%r" % get_active_exams())
         resp = self.client.get(self.reverse("contest_api"), {"id": other.id})
-        self.assertEqual(resp.data["error"], "exam-locked")
+        self.assertEqual(resp.data["error"], "exam-locked",
+                         msg="GET=%r other=%r active=%r exam=%r data=%r" % (
+                             resp.wsgi_request.GET, other.id, get_active_exam_ids(), self.exam.id, resp.data))
 
     def test_student_allowed_exam_problems_and_password(self):
         self._as_student()
@@ -131,6 +141,6 @@ class ExamLockMiddlewareTest(APITestCase):
         self._as_student()
         self.exam.end_time = now() - timedelta(minutes=1)
         self.exam.save(update_fields=["end_time"])
-        cache.clear()
+        cache.delete(ACTIVE_EXAM_CACHE_KEY)
         resp = self.client.get(self.reverse("problem_api"), {"limit": 20})
         self.assertSuccess(resp)
