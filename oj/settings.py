@@ -63,6 +63,7 @@ MIDDLEWARE = (
     'django.middleware.security.SecurityMiddleware',
     'account.middleware.AdminRoleRequiredMiddleware',
     'account.middleware.SessionRecordMiddleware',
+    'account.middleware.ExamLockMiddleware',
     # 'account.middleware.LogSqlMiddleware',
 )
 ROOT_URLCONF = 'oj.urls'

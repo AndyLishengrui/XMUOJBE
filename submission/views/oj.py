@@ -106,6 +106,11 @@ class SubmissionAPI(APIView):
         if not submission.check_user_permission(request.user):
             return self.error("No permission for this submission")
 
+        # 考试模式：学生只能查看本场考试的提交；历史提交 id 直接拒绝
+        from account.exam_lock import get_active_exam_ids, user_is_locked
+        if user_is_locked(request.user) and submission.contest_id not in get_active_exam_ids():
+            return self.error("考试进行中，仅可查看本场考试的提交")
+
         if submission.problem.rule_type == ProblemRuleType.OI or request.user.is_admin_role():
             submission_data = SubmissionModelSerializer(submission).data
         else:

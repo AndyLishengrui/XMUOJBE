@@ -14,6 +14,7 @@ from django.utils import timezone
 from requests.exceptions import RequestException
 
 from account.decorators import super_admin_required
+from account.exam_lock import get_exam_mode
 from account.models import User
 from contest.models import Contest
 from judge.dispatcher import process_pending_task
@@ -93,6 +94,8 @@ class WebsiteConfigAPI(APIView):
                ["website_base_url", "website_name", "website_name_shortcut",
                 "website_footer", "allow_register", "submission_list_show_all",
                 "show_problem_links"]}
+        # 考试模式状态：前端用来隐藏导航/路由守卫，考后自动恢复
+        ret["exam_mode"] = get_exam_mode(request)
         return self.success(ret)
 
     @super_admin_required

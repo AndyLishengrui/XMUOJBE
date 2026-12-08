@@ -46,6 +46,59 @@ class AdminRoleRequiredMiddleware(MiddlewareMixin):
                 return JSONResponse.response({"error": "login-required", "data": "Please login in first"})
 
 
+class ExamLockMiddleware(MiddlewareMixin):
+    """
+    考试窗口内锁定非管理员学生：只允许本场考试相关 API。
+    必须放在 SessionRecordMiddleware 之后（需要 request.user / request.ip）。
+    """
+
+    def process_request(self, request):
+        path = request.path_info
+        # 只拦 OJ 自己的 API；后台、静态资源、健康检查、非 API 页面不拦
+        if not path.startswith("/api/") or path.startswith("/api/admin/"):
+            return None
+        if request.method == "OPTIONS":
+            return None
+
+        from account.exam_lock import (
+            allowed_for_anonymous,
+            allowed_for_locked_user,
+            client_ip,
+            get_active_exams,
+            is_exam_admin,
+            user_is_locked,
+        )
+
+        exams = get_active_exams()
+        if not exams:
+            return None
+
+        user = getattr(request, "user", None)
+        if is_exam_admin(user):
+            return None
+
+        if user_is_locked(user):
+            if allowed_for_locked_user(request):
+                return None
+        elif not getattr(user, "is_authenticated", False):
+            # 匿名请求：考试期间只放登录/站点配置，堵住"退出登录翻题库"
+            if allowed_for_anonymous(request):
+                return None
+        else:
+            # 未锁定用户（目前第一阶段没有名单，实际不会走到这里）
+            return None
+
+        import logging
+        logging.getLogger("exam_audit").info(
+            f"deny|user={getattr(user, 'id', None)}|username={getattr(user, 'username', '')}|"
+            f"ip={client_ip(request)}|method={request.method}|path={path}"
+        )
+        return JSONResponse.response({
+            "error": "exam-locked",
+            "data": "考试进行中，仅可访问本场考试页面"
+        })
+
+
 class LogSqlMiddleware(MiddlewareMixin):
     def process_response(self, request, response):
         print("\033[94m", "#" * 30, "\033[0m")
