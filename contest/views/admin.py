@@ -10,6 +10,7 @@ from django.http import FileResponse
 from django.utils.timezone import now
 
 from account.decorators import check_contest_permission, ensure_created_by
+from account.exam_lock import ACTIVE_EXAM_CACHE_KEY
 from account.models import User
 from submission.models import Submission, JudgeStatus
 from utils.api import APIView, validate_serializer
@@ -38,6 +39,21 @@ ADMIN_CONTEST_ORDERING_FIELDS = {
 
 
 class ContestAPI(APIView):
+    @staticmethod
+    def _check_exam_users(data):
+        """考试名单只认学号/用户名；必须真实存在，防止姓名/表头混进来后静默不生效。"""
+        if "exam_users" not in data:
+            return None
+        cleaned = sorted({str(u).strip() for u in (data.get("exam_users") or []) if str(u).strip()})
+        data["exam_users"] = cleaned
+        if not data.get("is_exam") or not cleaned:
+            return None
+        existing = set(User.objects.filter(username__in=cleaned).values_list("username", flat=True))
+        unknown = [u for u in cleaned if u not in existing]
+        if unknown:
+            return "考试名单中不存在这些学号/用户名：" + "、".join(unknown)
+        return None
+
     @validate_serializer(CreateConetestSeriaizer)
     def post(self, request):
         data = request.data
@@ -53,7 +69,11 @@ class ContestAPI(APIView):
                 ip_network(ip_range, strict=False)
             except ValueError:
                 return self.error(f"{ip_range} is not a valid cidr network")
+        err = self._check_exam_users(data)
+        if err:
+            return self.error(err)
         contest = Contest.objects.create(**data)
+        cache.delete(ACTIVE_EXAM_CACHE_KEY)
         return self.success(ContestAdminSerializer(contest).data)
 
     @validate_serializer(EditConetestSeriaizer)
@@ -75,6 +95,9 @@ class ContestAPI(APIView):
                 ip_network(ip_range, strict=False)
             except ValueError:
                 return self.error(f"{ip_range} is not a valid cidr network")
+        err = self._check_exam_users(data)
+        if err:
+            return self.error(err)
         if not contest.real_time_rank and data.get("real_time_rank"):
             cache_key = f"{CacheKey.contest_rank_cache}:{contest.id}"
             cache.delete(cache_key)
@@ -82,6 +105,7 @@ class ContestAPI(APIView):
         for k, v in data.items():
             setattr(contest, k, v)
         contest.save()
+        cache.delete(ACTIVE_EXAM_CACHE_KEY)
         return self.success(ContestAdminSerializer(contest).data)
 
     def get(self, request):
