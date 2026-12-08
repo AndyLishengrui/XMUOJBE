@@ -1,6 +1,6 @@
 import random
 from collections import defaultdict
-from django.db.models import Q
+from django.db.models import F, Q
 from utils.api import APIView
 from account.decorators import check_contest_permission, check_contest_password
 from ..models import Problem, ProblemRuleType
@@ -78,7 +78,9 @@ class ProblemAPI(APIView):
         if not limit:
             return self.error("Limit is needed")
 
-        problems = Problem.objects.select_related("created_by").filter(contest_id__isnull=True, visible=True)
+        problems = Problem.objects.select_related("created_by") \
+            .filter(contest_id__isnull=True, visible=True) \
+            .order_by(F("sort_order").asc(nulls_last=True), "create_time", "id")
         # 按照标签筛选
         tag_text = request.GET.get("tag")
         if tag_text:

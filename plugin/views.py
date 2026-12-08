@@ -3,7 +3,7 @@ import os
 import zipfile
 
 from django.contrib import auth
-from django.db.models import Q
+from django.db.models import F, Q
 from django.conf import settings
 from django.http import StreamingHttpResponse
 from wsgiref.util import FileWrapper
@@ -160,7 +160,9 @@ class PluginContestListAPI(APIView):
 
 class PluginProblemsetAPI(APIView, ProblemStatusMixin):
     def get(self, request):
-        problems = Problem.objects.select_related("created_by").filter(contest_id__isnull=True, visible=True)
+        problems = Problem.objects.select_related("created_by") \
+            .filter(contest_id__isnull=True, visible=True) \
+            .order_by(F("sort_order").asc(nulls_last=True), "create_time", "id")
         keyword = request.GET.get("keyword", "").strip()
         difficulty = request.GET.get("difficulty")
         tag = request.GET.get("tag")

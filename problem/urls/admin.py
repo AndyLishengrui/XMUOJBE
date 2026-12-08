@@ -5,12 +5,13 @@ from ..views.admin import (ContestProblemAPI, ProblemAPI, TestCaseAPI, MakeConte
                            CompileSPJAPI, AddContestProblemAPI, ExportProblemAPI, ImportProblemAPI,
                            FPSProblemImport, ProblemTagAdminAPI, ProblemTagAuditAPI, ProblemTagMergeAPI,
                            CourseAdminAPI, ChapterAdminAPI, ChapterProblemAdminAPI,
-                           MoveChapterProblemAdminAPI, ProblemTitlesAdminAPI)
+                           MoveChapterProblemAdminAPI, ProblemTitlesAdminAPI, PublicProblemOrderAPI)
 
 urlpatterns = [
     url(r"^test_case/?$", TestCaseAPI.as_view(), name="test_case_api"),
     url(r"^compile_spj/?$", CompileSPJAPI.as_view(), name="compile_spj"),
     url(r"^problem/?$", ProblemAPI.as_view(), name="problem_admin_api"),
+    url(r"^problem/order/?$", PublicProblemOrderAPI.as_view(), name="public_problem_order_api"),
     url(r"^problem/batch_update/?$", BatchUpdateProblemAPI.as_view(), name="problem_batch_update_admin_api"),
     url(r"^problem/tags/?$", ProblemTagAdminAPI.as_view(), name="problem_tag_admin_api"),
     url(r"^problem/tag_audit/?$", ProblemTagAuditAPI.as_view(), name="problem_tag_audit_api"),

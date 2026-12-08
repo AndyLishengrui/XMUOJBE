@@ -89,6 +89,9 @@ class Problem(models.Model):
     share_submission = models.BooleanField(default=False)
     # None=继承所属实验/题库设置；True=强制显示；False=强制隐藏
     show_links = models.NullBooleanField(default=None)
+    # 公共题库人工编排的展示顺序（仅 /problem 列表使用，不改题号、不影响实验/比赛内顺序）
+    # None = 未编排，按 create_time 排在已编排题目之后
+    sort_order = models.IntegerField(null=True, blank=True, db_index=True)
 
     class Meta:
         db_table = "problem"

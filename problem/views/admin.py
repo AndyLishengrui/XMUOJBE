@@ -8,10 +8,10 @@ from wsgiref.util import FileWrapper
 
 from django.conf import settings
 from django.db import transaction
-from django.db.models import Q, Count
+from django.db.models import F, Q, Count
 from django.http import StreamingHttpResponse, FileResponse
 
-from account.decorators import admin_role_required, problem_permission_required, ensure_created_by
+from account.decorators import admin_role_required, problem_permission_required, super_admin_required, ensure_created_by
 from contest.models import Contest, ContestStatus
 from fps.parser import FPSHelper, FPSParser
 from judge.dispatcher import SPJCompiler
@@ -473,6 +473,55 @@ class ProblemAPI(ProblemBase):
         #     shutil.rmtree(d, ignore_errors=True)
         problem.delete()
         return self.success()
+
+
+class PublicProblemOrderAPI(APIView):
+    """公共题库（/problem）展示顺序编排。仅 superadmin 可读写。
+
+    GET    -> 按当前展示顺序返回全部可见公共题
+    POST   -> {"order": [problem_id, ...]} 全量重排（必须与当前可见集合一致）
+    DELETE -> 清空编排，恢复按创建时间排序
+    """
+
+    def _visible_problems(self):
+        return Problem.objects.filter(contest_id__isnull=True, visible=True)
+
+    @super_admin_required
+    def get(self, request):
+        results = list(
+            self._visible_problems()
+            .order_by(F("sort_order").asc(nulls_last=True), "create_time", "id")
+            .values("id", "_id", "title", "difficulty", "sort_order")
+        )
+        return self.success({"total": len(results), "results": results})
+
+    @super_admin_required
+    def post(self, request):
+        order = request.data.get("order")
+        if not isinstance(order, list) or not all(
+                isinstance(item, int) and not isinstance(item, bool) for item in order):
+            return self.error("Invalid order")
+        if len(set(order)) != len(order):
+            return self.error("Duplicate problem ids")
+
+        with transaction.atomic():
+            problems = {
+                problem.id: problem
+                for problem in self._visible_problems().select_for_update()
+            }
+            if set(problems) != set(order):
+                return self.error("题库可见题目已变化，请刷新页面后重试")
+            # Django 2.1 没有 bulk_update；逐行 save(update_fields=...) 不会碰 last_update_time
+            for index, problem_id in enumerate(order, 1):
+                problem = problems[problem_id]
+                problem.sort_order = index
+                problem.save(update_fields=["sort_order"])
+        return self.success({"updated": len(order)})
+
+    @super_admin_required
+    def delete(self, request):
+        updated = self._visible_problems().update(sort_order=None)
+        return self.success({"updated": updated})
 
 
 class ContestProblemAPI(ProblemBase):
