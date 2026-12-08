@@ -25,6 +25,9 @@ class Contest(models.Model):
     visible = models.BooleanField(default=True)
     allowed_ip_ranges = JSONField(default=list)
     is_exam = models.BooleanField(default=False)
+    # 考试名单（学号/用户名）。空列表 = 考试期间锁定全部非管理员；
+    # 非空 = 只有名单内的学生会进入考试模式，其他课程学生正常使用。
+    exam_users = JSONField(default=list, blank=True)
     # 是否向学生展示题目里的「参考题解 / 原题链接」（实验级；题目级可覆盖）
     show_problem_links = models.BooleanField(default=False)
     # 题库（老师自编题单）而非课堂实验：决定它出现在「题库」还是「实验」列表里。

@@ -53,6 +53,7 @@ def _exam_row(exam):
         "title": exam.title,
         "end_time": exam.end_time,
         "allowed_ip_ranges": list(exam.allowed_ip_ranges or []),
+        "exam_users": [str(u).strip() for u in (exam.exam_users or []) if str(u).strip()],
     }
 
 
@@ -69,7 +70,7 @@ def get_active_exams():
             visible=True,
             start_time__lte=now(),
             end_time__gte=now(),
-        ).order_by("end_time").only("id", "title", "end_time", "allowed_ip_ranges")
+        ).order_by("end_time").only("id", "title", "end_time", "allowed_ip_ranges", "exam_users")
     )
     rows = [_exam_row(e) for e in exams]
     # 空结果只缓存 2 秒：考试开始/结束后尽快切换状态，又不至于每个请求都查库
@@ -90,13 +91,42 @@ def is_exam_admin(user):
     )
 
 
+def _exam_covers_user(exam, user):
+    """考试名单为空 = 全部非管理员；非空 = 只匹配学号/用户名。"""
+    names = exam.get("exam_users") or []
+    if not names:
+        return True
+    tokens = {str(n).strip() for n in names if str(n).strip()}
+    return user.username in tokens or str(user.id) in tokens
+
+
+def get_exam_for_user(user):
+    """当前用户应进入的考试；不在名单内返回 None（其他课程学生不受影响）。"""
+    if not getattr(user, "is_authenticated", False) or is_exam_admin(user):
+        return None
+    for exam in get_active_exams():
+        if _exam_covers_user(exam, user):
+            return exam
+    return None
+
+
 def user_is_locked(user):
-    """已登录的非管理员用户，在考试窗口内一律锁定。"""
-    if not get_active_exams():
+    """当前用户是否处于考试锁（名单外学生 / 管理员 / 匿名均为 False）。"""
+    return get_exam_for_user(user) is not None
+
+
+def anonymous_is_locked(request):
+    """匿名请求是否要被考试锁拦截。
+
+    - 任一场考试名单为空（全站模式）→ 所有匿名数据 API 封禁；
+    - 全部考试都有名单 → 只封考场 IP 的匿名请求（需配置 allowed_ip_ranges）。
+    """
+    exams = get_active_exams()
+    if not exams:
         return False
-    if not getattr(user, "is_authenticated", False):
-        return False
-    return not is_exam_admin(user)
+    if any(not (exam.get("exam_users") or []) for exam in exams):
+        return True
+    return is_exam_ip(client_ip(request), exams)
 
 
 def client_ip(request):
@@ -133,13 +163,16 @@ def get_exam_mode(request):
     exams = get_active_exams()
     if not exams:
         return {"active": False, "locked": False}
-    exam = exams[0]
+    exam = get_exam_for_user(getattr(request, "user", None))
+    if exam is None:
+        # 有考试正在进行，但当前用户不在名单内（或其他课程学生/管理员）
+        return {"active": True, "locked": False}
     return {
         "active": True,
         "contest_id": exam["id"],
         "title": exam["title"],
         "end_time": exam["end_time"].isoformat() if exam["end_time"] else None,
-        "locked": user_is_locked(getattr(request, "user", None)),
+        "locked": True,
     }
 
 

@@ -93,6 +93,33 @@ class ExamLockMiddlewareTest(APITestCase):
         resp = self.client.get(self.reverse("contest_problem_api"), {"contest_id": 999999})
         self.assertEqual(resp.data["error"], "exam-locked")
 
+    def test_roster_only_locks_listed_students(self):
+        other = self.create_user("other_course", "other_course_123", login=False)
+        self.exam.exam_users = ["student_lock"]
+        self.exam.save(update_fields=["exam_users"])
+        cache.delete(ACTIVE_EXAM_CACHE_KEY)
+
+        self._as_student()
+        resp = self.client.get(self.reverse("submission_list_api"), {"limit": 20})
+        self.assertEqual(resp.data["error"], "exam-locked")
+
+        # 名单外的其他课程学生：不进考试模式，正常使用
+        self.client.logout()
+        self.client.login(username="other_course", password="other_course_123")
+        resp = self.client.get(self.reverse("submission_list_api"), {"limit": 20})
+        self.assertSuccess(resp)
+        resp = self.client.get(self.reverse("website_info_api"))
+        self.assertSuccess(resp)
+        self.assertFalse(resp.data["data"]["exam_mode"]["locked"])
+
+    def test_roster_mode_anonymous_not_blocked_without_exam_ip(self):
+        self.exam.exam_users = ["student_lock"]
+        self.exam.save(update_fields=["exam_users"])
+        cache.delete(ACTIVE_EXAM_CACHE_KEY)
+        self.client.logout()
+        resp = self.client.get(self.reverse("problem_api"), {"limit": 20})
+        self.assertSuccess(resp)
+
     def test_website_config_exposes_exam_mode(self):
         self._as_student()
         resp = self.client.get(self.reverse("website_info_api"))

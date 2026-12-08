@@ -63,6 +63,7 @@ class ExamLockMiddleware(MiddlewareMixin):
         from account.exam_lock import (
             allowed_for_anonymous,
             allowed_for_locked_user,
+            anonymous_is_locked,
             client_ip,
             get_active_exams,
             is_exam_admin,
@@ -77,16 +78,18 @@ class ExamLockMiddleware(MiddlewareMixin):
         if is_exam_admin(user):
             return None
 
-        if user_is_locked(user):
+        if getattr(user, "is_authenticated", False):
+            # 名单外学生（其他课程）完全不受影响
+            if not user_is_locked(user):
+                return None
             if allowed_for_locked_user(request):
                 return None
-        elif not getattr(user, "is_authenticated", False):
-            # 匿名请求：考试期间只放登录/站点配置，堵住"退出登录翻题库"
+        else:
+            # 匿名请求：全站模式封所有；名单模式只封考场 IP（防止退出登录翻题库）
+            if not anonymous_is_locked(request):
+                return None
             if allowed_for_anonymous(request):
                 return None
-        else:
-            # 未锁定用户（目前第一阶段没有名单，实际不会走到这里）
-            return None
 
         import logging
         logging.getLogger("exam_audit").info(
