@@ -296,7 +296,8 @@ class ExamDashboardAPI(APIView):
                 "status": status,
                 "submission_count": sub_cnt,
                 "accepted_count": ac_cnt,
-                "total_score": rank.get("total_score", 0) if rank else 0,
+                "total_score": (rank.get("total_score", 0) if rank
+                                else (part["total_score"] if part else 0)),
                 "last_activity": last_activity.isoformat() if last_activity else None,
             })
 
