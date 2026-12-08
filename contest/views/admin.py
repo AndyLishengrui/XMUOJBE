@@ -5,7 +5,7 @@ from ipaddress import ip_network
 
 import dateutil.parser
 from django.db import OperationalError, ProgrammingError, connection, transaction
-from django.db.models import Count, Q
+from django.db.models import Count, Q, Max
 from django.http import FileResponse
 from django.utils.timezone import now
 
@@ -18,7 +18,7 @@ from utils.cache import cache
 from utils.constants import CacheKey, ContestRuleType, ContestStatus
 from utils.shortcuts import rand_str
 from utils.tasks import delete_files
-from ..models import Contest, ContestAnnouncement, ACMContestRank, OIContestRank
+from ..models import Contest, ContestAnnouncement, ACMContestRank, OIContestRank, ContestParticipation
 from ..serializers import (ContestAnnouncementSerializer, ContestAdminSerializer,
                            CreateConetestSeriaizer, CreateContestAnnouncementSerializer,
                            EditConetestSeriaizer, EditContestAnnouncementSerializer,
@@ -205,6 +205,129 @@ class ContestAPI(APIView):
             contest.save(update_fields=["visible"])
         cache.delete(cache_key)
         return self.success({"id": contest.id, "mode": "soft", "visible": contest.visible})
+
+
+class ExamDashboardAPI(APIView):
+    """考试看板：按名单显示每个学生的进入/提交/AC/总分/最后活动。"""
+
+    def get(self, request):
+        contest_id = request.GET.get("contest_id")
+        if not contest_id:
+            return self.error("Parameter error, contest_id is required")
+        try:
+            contest = Contest.objects.get(id=contest_id)
+            ensure_created_by(contest, request.user)
+        except Contest.DoesNotExist:
+            return self.error("Contest does not exist")
+
+        roster = [str(u).strip() for u in (contest.exam_users or []) if str(u).strip()]
+        if not roster:
+            entered = ContestParticipation.objects.filter(contest=contest).count()
+            submitted = Submission.objects.filter(contest=contest).values("user_id").distinct().count()
+            return self.success({
+                "contest": {"id": contest.id, "title": contest.title, "is_exam": contest.is_exam},
+                "roster_configured": False,
+                "roster_count": 0,
+                "unknown": [],
+                "summary": {"total": 0, "entered": entered, "submitted": submitted,
+                            "ac_users": 0, "avg_score": 0},
+                "rows": [], "total": 0, "page": 1, "limit": 50,
+            })
+
+        users = list(User.objects.filter(username__in=roster)
+                     .select_related("userprofile").order_by("username"))
+        known_names = {u.username for u in users}
+        unknown = [u for u in roster if u not in known_names]
+        user_ids = [u.id for u in users]
+
+        parts = {
+            p["user_id"]: p for p in ContestParticipation.objects.filter(
+                contest=contest, user_id__in=user_ids
+            ).values("user_id", "last_enter_time", "enter_count", "has_submission",
+                     "submission_number", "accepted_number", "total_score")
+        }
+        subs = {
+            s["user_id"]: s for s in Submission.objects.filter(
+                contest=contest, user_id__in=user_ids
+            ).values("user_id").annotate(
+                cnt=Count("id"),
+                ac=Count("id", filter=Q(result=JudgeStatus.ACCEPTED)),
+                last=Max("create_time"),
+            )
+        }
+        if contest.rule_type == ContestRuleType.OI:
+            rank_model = OIContestRank
+            rank_fields = ("user_id", "total_score", "submission_number")
+        else:
+            rank_model = ACMContestRank
+            rank_fields = ("user_id", "accepted_number", "submission_number")
+        ranks = {
+            r["user_id"]: r for r in rank_model.objects.filter(
+                contest=contest, user_id__in=user_ids
+            ).values(*rank_fields)
+        }
+
+        all_rows = []
+        for u in users:
+            part = parts.get(u.id)
+            sub = subs.get(u.id)
+            rank = ranks.get(u.id)
+            sub_cnt = sub["cnt"] if sub else 0
+            ac_cnt = sub["ac"] if sub else 0
+            if sub_cnt:
+                status = "submitted"
+            elif part:
+                status = "entered"
+            else:
+                status = "not_started"
+            last_times = []
+            if sub and sub["last"]:
+                last_times.append(sub["last"])
+            if part and part["last_enter_time"]:
+                last_times.append(part["last_enter_time"])
+            last_activity = max(last_times) if last_times else None
+            try:
+                real_name = u.userprofile.real_name or ""
+            except Exception:
+                real_name = ""
+            all_rows.append({
+                "username": u.username,
+                "real_name": real_name,
+                "status": status,
+                "submission_count": sub_cnt,
+                "accepted_count": ac_cnt,
+                "total_score": rank.get("total_score", 0) if rank else 0,
+                "last_activity": last_activity.isoformat() if last_activity else None,
+            })
+
+        keyword = (request.GET.get("keyword") or "").strip().lower()
+        filtered = all_rows
+        if keyword:
+            filtered = [r for r in all_rows
+                        if keyword in r["username"].lower() or keyword in (r["real_name"] or "").lower()]
+
+        total = len(filtered)
+        try:
+            page = max(1, int(request.GET.get("page", 1)))
+            limit = min(200, max(1, int(request.GET.get("limit", 50))))
+        except (TypeError, ValueError):
+            page, limit = 1, 50
+        start = (page - 1) * limit
+        rows = filtered[start:start + limit]
+
+        entered = sum(1 for r in all_rows if r["status"] in ("entered", "submitted"))
+        submitted = sum(1 for r in all_rows if r["submission_count"] > 0)
+        ac_users = sum(1 for r in all_rows if r["accepted_count"] > 0)
+        avg_score = round(sum(r["total_score"] or 0 for r in all_rows) / len(all_rows), 2) if all_rows else 0
+        return self.success({
+            "contest": {"id": contest.id, "title": contest.title, "is_exam": contest.is_exam},
+            "roster_configured": True,
+            "roster_count": len(users),
+            "unknown": unknown,
+            "summary": {"total": len(all_rows), "entered": entered, "submitted": submitted,
+                        "ac_users": ac_users, "avg_score": avg_score},
+            "rows": rows, "total": total, "page": page, "limit": limit,
+        })
 
 
 class ContestTeacherListAPI(APIView):

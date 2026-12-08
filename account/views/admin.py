@@ -326,3 +326,32 @@ class ResetUserPasswordAPI(APIView):
         user.set_password(data["new_password"])
         user.save()
         return self.success()
+
+
+class UserLookupAPI(APIView):
+    """批量查询学号/用户名 → 姓名，供考试名单管理页显示；最多 2000 个。"""
+
+    @admin_role_required
+    def post(self, request):
+        raw = request.data.get("usernames") or []
+        if not isinstance(raw, list):
+            return self.error("usernames must be a list")
+        usernames = list(dict.fromkeys(str(x).strip() for x in raw if str(x).strip()))[:2000]
+        users = User.objects.filter(username__in=usernames).select_related("userprofile")
+        by_name = {}
+        for u in users:
+            real_name = ""
+            try:
+                real_name = u.userprofile.real_name or ""
+            except UserProfile.DoesNotExist:
+                pass
+            by_name[u.username] = {
+                "id": u.id,
+                "username": u.username,
+                "real_name": real_name,
+                "admin_type": u.admin_type,
+            }
+        return self.success({
+            "users": list(by_name.values()),
+            "unknown": [name for name in usernames if name not in by_name],
+        })
