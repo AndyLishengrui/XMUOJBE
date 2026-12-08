@@ -10,6 +10,7 @@ import os
 import re
 import subprocess
 import sys
+import textwrap
 import time
 
 sys.path.insert(0, "/opt/algo-coach")
@@ -21,12 +22,17 @@ logger = logging.getLogger("verifier")
 
 def extract_fix_code(report_text: str) -> str:
     """Extract the fixed code from a report. Returns '' if not extractable."""
-    # Look for code between ```cpp ... ``` or ``` ... ```
-    m = re.search(r"```(?:cpp|c\+\+)?\s*\n(.*?)```", report_text, re.DOTALL)
+    text = report_text or ""
+    # 报告 v2（2026-11-02）：code_analysis 里 FIX 是最后一段，前缀 ✅ 最小修改 / ✅ 正确代码
+    m = re.search(r"✅\s*(?:最小修改|正确代码)\s*\n(.*)\Z", text, re.DOTALL)
+    if m:
+        return textwrap.dedent(m.group(1)).strip()
+    # 旧格式：```cpp ... ``` 或 ``` ... ```
+    m = re.search(r"```(?:cpp|c\+\+)?\s*\n(.*?)```", text, re.DOTALL)
     if m:
         return m.group(1).strip()
     # Alternative: look for FIX: section
-    m = re.search(r"FIX:\s*```\s*\n?(.*?)```", report_text, re.DOTALL | re.IGNORECASE)
+    m = re.search(r"FIX:\s*```\s*\n?(.*?)```", text, re.DOTALL | re.IGNORECASE)
     if m:
         return m.group(1).strip()
     return ""

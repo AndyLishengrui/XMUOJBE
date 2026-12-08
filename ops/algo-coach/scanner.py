@@ -180,12 +180,14 @@ def find_stuck_students(result_code: int, trigger: int, review_type: str,
             GROUP BY s.user_id, s.problem_id, s.username, p._id, p.title
             HAVING COUNT(*) >= {trigger}
         ),
+        -- 「已经 AC 过」按题目 _id 判定、且不限比赛，与 worker 的 AC 预筛口径一致。
+        -- 2026-11-02：以前只看目标比赛内的 AC + 只按 problem 行号比对，学生 AC 了
+        -- 同 _id 的另一份副本仍会被每 5 分钟入队，worker 再以 already AC 丢掉。
         has_ac AS (
-            SELECT DISTINCT s.user_id, s.problem_id
+            SELECT DISTINCT s.user_id, p._id AS problem_code
             FROM submission s
             JOIN problem p ON s.problem_id = p.id
             WHERE s.result = 0
-              {contest_filter}
         ),
         latest_fail AS (
             SELECT DISTINCT ON (s.user_id, s.problem_id)
@@ -197,10 +199,10 @@ def find_stuck_students(result_code: int, trigger: int, review_type: str,
             ORDER BY s.user_id, s.problem_id, s.create_time DESC
         )
         SELECT fc.username, fc._id, fc.title, fc.fail_cnt,
-               lf.sub_id, SUBSTRING(lf.code FROM 1 FOR 3000)
+               lf.sub_id, SUBSTRING(lf.code FROM 1 FOR 8000)
         FROM fail_counts fc
         JOIN latest_fail lf ON fc.user_id = lf.user_id AND fc.problem_id = lf.problem_id
-        LEFT JOIN has_ac ac ON fc.user_id = ac.user_id AND fc.problem_id = ac.problem_id
+        LEFT JOIN has_ac ac ON fc.user_id = ac.user_id AND fc._id = ac.problem_code
         WHERE ac.user_id IS NULL
         ORDER BY fc.fail_cnt DESC, fc.last_fail DESC
         LIMIT 30;
@@ -226,6 +228,7 @@ def enqueue_students(students: list) -> int:
     """Add stuck students to the review queue. Skip duplicates. Returns count added."""
     added = 0
     cooled = 0
+    already = 0
     with db_session() as db:
         for s in students:
             existing = db.execute(
@@ -234,6 +237,18 @@ def enqueue_students(students: list) -> int:
                 (s["submission_id"], s["submission_id"])
             ).fetchone()
             if existing:
+                continue
+
+            # 已有 done 报告：worker 生成前本来也会跳过（has_done_report）。
+            # 2026-11-02 之前只按 submission_id 去重，学生换一条新提交就会被每 5 分钟
+            # 反复入队（每天 2k–12.7k 条空转）。这里按 (学生, 题目) 直接跳过。
+            done = db.execute(
+                "SELECT 1 FROM review_reports WHERE username = ? AND problem_id = ? "
+                "AND status = 'done' LIMIT 1",
+                (s["username"], s["problem_id"])
+            ).fetchone()
+            if done:
+                already += 1
                 continue
 
             # 冷却：同一学生同一题，REPORT_COOLDOWN_MINUTES 内已经出过报告就跳过
@@ -257,6 +272,8 @@ def enqueue_students(students: list) -> int:
             )
             added += 1
             logger.info(f"Enqueued [{s['review_type']}] {s['username']}/{s['problem_id']} ({s['fail_count']} fails)")
+    if already:
+        logger.info(f"  （{already} 条已有报告跳过）")
     if cooled:
         logger.info(f"  （{cooled} 条因 {REPORT_COOLDOWN_MINUTES} 分钟冷却跳过）")
     return added

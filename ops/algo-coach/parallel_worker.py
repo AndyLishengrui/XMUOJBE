@@ -76,6 +76,35 @@ def workers_for_queue(depth: int, max_workers: int = 3) -> int:
         return min(3, max_workers)
 
 
+# 2026-10-12：白天改走云端 API（不占本机 CPU），所以窗口外不再需要 0 个 worker。
+# 2026-11-18：老师要求全部走免费云端 API（付费兜底），本地 Ollama 停用 ⇒ 全天都是云端模式。
+CLOUD_ENABLED = os.environ.get("COACH_CLOUD_ENABLED", "1") == "1"
+CLOUD_DISABLE_FLAG = "/opt/algo-coach/.no_cloud"
+FREE_ENABLED = os.environ.get("COACH_FREE_ENABLED", "1") == "1"
+FREE_DISABLE_FLAG = "/opt/algo-coach/.no_free"
+ALL_CLOUD = os.environ.get("COACH_ALL_CLOUD", "1") == "1"
+
+
+def cloud_available() -> bool:
+    free_ok = FREE_ENABLED and not os.path.exists(FREE_DISABLE_FLAG)
+    paid_ok = CLOUD_ENABLED and not os.path.exists(CLOUD_DISABLE_FLAG)
+    return free_ok or paid_ok
+
+
+def target_workers(depth: int, max_night: int = 3) -> int:
+    """ALL_CLOUD（默认）：全天固定 1 个云端 worker（免费端点有并发上限，不扩容）。
+
+    COACH_ALL_CLOUD=0 时恢复老行为：窗口内按队列深度 1-3 个本地 worker；
+    窗口外固定 1 个云端 worker，云端关掉时 0 个。"""
+    if ALL_CLOUD:
+        return 1 if cloud_available() else 0
+    if in_coach_window():
+        return workers_for_queue(depth, max_night)
+    if not cloud_available():
+        return 0
+    return 1
+
+
 class ParallelWorkerLauncher:
     def __init__(self, max_workers: int = 3, relax_cpu: bool = None,
                  force_night: bool = False, force_day: bool = False):
@@ -125,7 +154,7 @@ class ParallelWorkerLauncher:
     def run(self):
         # Determine initial worker count from queue depth
         queue_depth = get_queue_depth()
-        target = workers_for_queue(queue_depth, self.max_workers) if in_coach_window() else 0
+        target = target_workers(queue_depth, self.max_workers)
         mode = "night" if self.relax_cpu else "day"
 
         logger.info(f"=== Parallel Worker Launcher ===")
@@ -160,18 +189,26 @@ class ParallelWorkerLauncher:
 
                 # Update queue depth
                 queue_depth = get_queue_depth()
-                if in_coach_window():
-                    target = workers_for_queue(queue_depth, self.max_workers)
+                target = target_workers(queue_depth, self.max_workers)
+                if ALL_CLOUD:
+                    pass  # 全天云端，无昼夜切换
+                elif in_coach_window():
                     if self.window_paused:
-                        logger.info("进入低峰窗口，恢复处理队列")
+                        logger.info("进入低峰窗口，切回本地 Ollama（1-3 worker）")
                         self.window_paused = False
                 else:
-                    # 低峰窗口外一个 worker 都不留：绝不和 OJ 抢资源
-                    target = 0
+                    # 窗口外：留 1 个 worker 走云端 API；云端关掉时才是 0
                     if not self.window_paused:
-                        logger.info(
-                            f"低峰窗口外（北京时间 {datetime.now().hour}:00，窗口 "
-                            f"{COACH_WINDOW_START}:00-{COACH_WINDOW_END}:00）—— 停止全部 worker")
+                        if target:
+                            logger.info(
+                                "低峰窗口外（北京时间 %d:00，窗口 %d:00-%d:00）"
+                                "—— 切到日间云端模式（1 worker，不占本机 CPU）" % (
+                                    datetime.now().hour, COACH_WINDOW_START,
+                                    COACH_WINDOW_END))
+                        else:
+                            logger.info(
+                                "低峰窗口外且云端已关闭（北京时间 %d:00）—— 停止全部 worker" % (
+                                    datetime.now().hour,))
                         self.window_paused = True
 
                 # Only scale if target differs
@@ -186,10 +223,10 @@ class ParallelWorkerLauncher:
                     if now_night != self.relax_cpu:
                         logger.info(f"Day/night transition: relax_cpu {self.relax_cpu} → {now_night}")
                         self.relax_cpu = now_night
-                        # Update max_workers: night can use 3, day capped at 2
-                        self.max_workers = 3 if now_night else 2
+                        # Update max_workers: night (local Ollama) can use 3, day (cloud) only 1
+                        self.max_workers = 3 if now_night else 1
                         # Re-evaluate target with new max
-                        target = workers_for_queue(queue_depth, self.max_workers)
+                        target = target_workers(queue_depth, self.max_workers)
                         live = len([p for p in self.processes if p.poll() is None])
                         if target != live:
                             self._scale(target)
@@ -236,7 +273,7 @@ def main():
     parser.add_argument("--night", action="store_true",
                         help="Force night mode (relax CPU, up to 3 workers)")
     parser.add_argument("--day", action="store_true",
-                        help="Force day mode (strict CPU, max 2 workers)")
+                        help="Force day mode (cloud backend, exactly 1 worker)")
     parser.add_argument("--relax-cpu", action="store_true", default=None,
                         help="Relax CPU load check")
     args = parser.parse_args()
@@ -250,7 +287,14 @@ def main():
     elif force_day:
         relax_cpu = False
 
-    max_workers = 3 if force_night else (1 if force_day else (3 if is_nighttime() else 2))
+    if ALL_CLOUD:
+        # 全天云端（免费优先）：固定 1 个 worker、不做昼夜切换
+        force_day = True
+        relax_cpu = False
+        max_workers = 1
+    else:
+        # 白天（云端）只留 1 个 worker；夜间（本地 Ollama）最多 3 个
+        max_workers = 3 if force_night else (1 if force_day else (3 if is_nighttime() else 1))
 
     launcher = ParallelWorkerLauncher(
         max_workers=max_workers,

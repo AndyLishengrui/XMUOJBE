@@ -273,6 +273,29 @@ else
     log "✅ No low-AC anomaly problems detected"
 fi
 
+# ─── 12. Test-case directory ownership (must be 12000:12003) ──────────────
+
+# 判题数据目录的属主/属组必须是 12000:12003（容器里的 server:spj）。
+# 后端 gunicorn 以 `--user server`（uid 12000）跑 ⇒ 属主是 root 的判题目录它读不了，
+# 「添加题目(克隆测试点) / 导出题目」会直接 500。2026-10-16 刘老师就是这么被坑的：
+# 10-15 夜里的 PTA 导入是**以 root** 在容器里跑的，新建的 83 个判题目录属主成了 root。
+# ⚠️ 判题机跑 root ⇒ 判题不受影响 ⇒「学生还能正常 AC」**不能**用来排除这类故障，必须查属主。
+# 全树 13 万条目实测 0.45s，每小时一次可忽略。
+TC_DIR="/OnlineJudgeDeploy/data/backend/test_case"
+TC_BAD=$(find "$TC_DIR" \( -not -uid 12000 -o -not -gid 12003 \) 2>/dev/null || true)
+if [ -n "$TC_BAD" ]; then
+    TC_BAD_N=$(echo "$TC_BAD" | wc -l)
+    alert "Test-case owner wrong (need 12000:12003): $TC_BAD_N entries — auto-fixing"
+    log "   头几个: $(echo "$TC_BAD" | head -3 | tr '\n' ' ')"
+    echo "$TC_BAD" | while read -r tc_p; do
+        chown -R 12000:12003 "$tc_p" 2>/dev/null || true
+    done
+    TC_LEFT=$(find "$TC_DIR" \( -not -uid 12000 -o -not -gid 12003 \) 2>/dev/null | wc -l)
+    log "🔧 chown -R 12000:12003 done, 剩余异常 $TC_LEFT 条"
+else
+    log "✅ Test-case dir ownership: all 12000:12003"
+fi
+
 # ─── Report ───────────────────────────────────────────────────────────────
 
 log "======== Health Check End ========"

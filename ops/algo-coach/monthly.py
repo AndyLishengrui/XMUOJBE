@@ -89,7 +89,8 @@ def generate_monthly(ym: str = None) -> dict:
         if r["status"] in ("done", "resolved"):
             resolved_count += 1 if r["ac_after"] else 0
         if r["common_pitfall"]:
-            error_types[r["common_pitfall"].strip()] += 1
+            # 报告 v2 的 TAG 是「类别｜一句提醒」；统计只取类别，避免每句提醒各成一类。
+            error_types[r["common_pitfall"].split("｜")[0].strip()] += 1
         total_views += r["view_count"] or 0
         if r["processed_at"] and r["created_at"]:
             generate_times.append(r["processed_at"] - r["created_at"])
