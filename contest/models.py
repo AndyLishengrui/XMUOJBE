@@ -32,6 +32,9 @@ class Contest(models.Model):
     exam_global = models.BooleanField(default=False)
     # 是否向学生展示题目里的「参考题解 / 原题链接」（实验级；题目级可覆盖）
     show_problem_links = models.BooleanField(default=False)
+    # 这场实验面向哪些教学班（2026-12-09：/contest「我的实验」默认视图）。
+    # 为空 = 未指定：按创建者（任课老师）的教学班兜底，见 ContestListAPI 的 my=1。
+    teaching_classes = models.ManyToManyField("TeachingClass", blank=True, related_name="contests")
     # 题库（老师自编题单）而非课堂实验：决定它出现在「题库」还是「实验」列表里。
     # 由后台比赛编辑页的显式开关决定，不靠标题关键词猜。
     is_question_bank = models.BooleanField(default=False)
@@ -111,15 +114,23 @@ class ContestParticipation(models.Model):
     total_score = models.IntegerField(default=0)
     is_calibrated = models.BooleanField(default=False)
     calibrated_at = models.DateTimeField(null=True)
+    # 进入考试时记录的真实客户端 IP（2026-12-09 起；未提交的学生也能看到来源）。
+    first_ip = models.TextField(null=True, blank=True)
+    last_ip = models.TextField(null=True, blank=True)
 
     @classmethod
-    def mark_enter(cls, user, contest):
-        obj, created = cls.objects.get_or_create(user=user, contest=contest)
+    def mark_enter(cls, user, contest, ip=None):
+        ip = (ip or "").strip() or None
+        defaults = {"first_ip": ip, "last_ip": ip} if ip else {}
+        obj, created = cls.objects.get_or_create(user=user, contest=contest, defaults=defaults)
         if not created:
-            cls.objects.filter(id=obj.id).update(
-                enter_count=models.F("enter_count") + 1,
-                last_enter_time=now()
-            )
+            fields = {
+                "enter_count": models.F("enter_count") + 1,
+                "last_enter_time": now(),
+            }
+            if ip:
+                fields["last_ip"] = ip
+            cls.objects.filter(id=obj.id).update(**fields)
         return obj
 
     @classmethod
@@ -302,3 +313,24 @@ class ContestAnnouncement(models.Model):
     class Meta:
         db_table = "contest_announcement"
         ordering = ("-create_time",)
+
+
+class TeachingClass(models.Model):
+    """教学班：任课老师 + 学生名单（2026-12-09）。
+
+    /contest「我的实验」用它判断学生属于哪位老师/哪个班：
+    - 学生只看到自己教学班关联的实验；未关联的实验按创建者兜底；
+    - 一个学生可以属于多个教学班（大一到大四、不同课程）；
+    - 助教代建的实验可以挂到任课老师的教学班下。
+    """
+
+    name = models.TextField()  # 例：Python班 / C程序设计班
+    teacher = models.ForeignKey(User, on_delete=models.CASCADE, related_name="teaching_classes")
+    term = models.TextField(null=True, blank=True)  # 例：2026-2027-1
+    is_active = models.BooleanField(default=True)
+    students = models.ManyToManyField(User, blank=True, related_name="joined_teaching_classes")
+    create_time = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = "contest_teaching_class"
+        ordering = ("teacher_id", "name")

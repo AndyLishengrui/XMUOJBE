@@ -1,17 +1,20 @@
 import copy
+import io
 import os
 import zipfile
 from ipaddress import ip_network
 
 import dateutil.parser
+import pytz
+import xlsxwriter
 from django.db import OperationalError, ProgrammingError, connection, transaction
-from django.db.models import Count, Q, Max
-from django.http import FileResponse
+from django.db.models import Count, Q, Max, Min
+from django.http import FileResponse, HttpResponse
 from django.utils.timezone import now
 
 from account.decorators import check_contest_permission, ensure_created_by
 from account.exam_lock import ACTIVE_EXAM_CACHE_KEY
-from account.models import User
+from account.models import AdminType, User
 from submission.models import Submission, JudgeStatus
 from utils.api import APIView, validate_serializer
 from utils.cache import cache
@@ -19,6 +22,7 @@ from utils.constants import CacheKey, ContestRuleType, ContestStatus
 from utils.shortcuts import rand_str
 from utils.tasks import delete_files
 from ..models import Contest, ContestAnnouncement, ACMContestRank, OIContestRank, ContestParticipation
+from ..rank_utils import compute_oi_finish_times
 from ..serializers import (ContestAnnouncementSerializer, ContestAdminSerializer,
                            CreateConetestSeriaizer, CreateContestAnnouncementSerializer,
                            EditConetestSeriaizer, EditContestAnnouncementSerializer,
@@ -231,7 +235,128 @@ class ContestAPI(APIView):
 
 
 class ExamDashboardAPI(APIView):
-    """考试看板：按名单显示每个学生的进入/提交/AC/总分/最后活动。"""
+    """考试看板：按名单显示 IP / 进入 / 提交 / AC / 总分 / 最后活动。
+
+    2026-12-09 升级（参考 py-exam Monitor）：
+    - IP：提交里记录的真实客户端 IP（X-Real-IP）+ 进入考试时记录的 IP（迁移 0018 起）；
+      下发首次/最近 IP、去重 IP 列表、IP 变化标记；
+    - 同 IP 检测：名单内多名考生共用 IP → 「疑似同网络」，只提示不下结论；
+    - 名单外提交：复核考试期间不在名单里的账号也提交过的情况（v1.1 前存在）；
+    - 状态筛选 / 白名单排序 / IP 搜索 / xlsx 导出（CST）。
+    """
+
+    STATUS_LABELS = {
+        "not_started": "未进入",
+        "entered": "已进入未提交",
+        "submitted": "已提交",
+    }
+
+    @staticmethod
+    def _iso(value):
+        return value.isoformat() if value else None
+
+    def _export_xlsx(self, contest, rows, summary, anomalies, outsiders):
+        cst = pytz.timezone("Asia/Shanghai")
+
+        def cst_str(value):
+            if not value:
+                return ""
+            return value.astimezone(cst).strftime("%Y-%m-%d %H:%M:%S")
+
+        out = io.BytesIO()
+        workbook = xlsxwriter.Workbook(out)
+        bold = workbook.add_format({"bold": True})
+        sheet = workbook.add_worksheet("考试看板")
+        headers = ["学号", "姓名", "状态", "首次 IP", "最近 IP", "IP 数", "同 IP 考生",
+                   "进入次数", "提交数", "AC 数", "总分",
+                   "完成时间(CST)", "用时(分钟)",
+                   "首次进入(CST)", "最近进入(CST)", "首次提交(CST)", "最近提交(CST)", "最后活动(CST)"]
+        for col, title in enumerate(headers):
+            sheet.write(0, col, title, bold)
+        for index, row in enumerate(rows, start=1):
+            shared = "；".join("%s %s" % (s["username"], s["real_name"] or "")
+                               for s in row["shared_ip_with"])
+            values = [
+                row["username"], row["real_name"] or "",
+                self.STATUS_LABELS.get(row["status"], row["status"]),
+                row["first_ip"] or "", row["last_ip"] or "",
+                row["distinct_ip_count"], shared, row["enter_count"],
+                row["submission_count"], row["accepted_count"], row["total_score"],
+                cst_str(row["finish_time"]),
+                round(float(row["elapsed_seconds"]) / 60.0, 1) if row["elapsed_seconds"] is not None else "",
+                cst_str(row["first_enter_time"]), cst_str(row["last_enter_time"]),
+                cst_str(row["first_submit_time"]), cst_str(row["last_submit_time"]),
+                cst_str(row["last_activity"]),
+            ]
+            for col, value in enumerate(values):
+                sheet.write(index, col, value)
+        sheet.set_column(0, 0, 18)
+        sheet.set_column(1, 1, 12)
+        sheet.set_column(2, 2, 14)
+        sheet.set_column(3, 4, 18)
+        sheet.set_column(6, 6, 36)
+        sheet.set_column(11, 17, 20)
+
+        detail = workbook.add_worksheet("异常汇总")
+        line = 0
+
+        def section(title):
+            nonlocal line
+            detail.write(line, 0, title, bold)
+            line += 1
+
+        section("汇总")
+        for key, label in (("total", "名单人数"), ("entered", "已进入"),
+                           ("submitted", "已提交"), ("unsubmitted", "未提交"),
+                           ("ac_users", "有 AC"), ("avg_score", "平均总分"),
+                           ("ip_changed", "IP 变化"), ("shared_ip_pairs", "同 IP 对"),
+                           ("outsider_submissions", "名单外提交")):
+            detail.write(line, 0, label)
+            detail.write(line, 1, summary.get(key, 0))
+            line += 1
+
+        line += 1
+        section("IP 变化")
+        for item in anomalies["ip_changed"]:
+            detail.write(line, 0, item["username"])
+            detail.write(line, 1, item["real_name"] or "")
+            detail.write(line, 2, " → ".join(item["ip_list"]))
+            line += 1
+        if not anomalies["ip_changed"]:
+            detail.write(line, 0, "无")
+            line += 1
+
+        line += 1
+        section("同 IP 考生（疑似同网络，仅供参考）")
+        for item in anomalies["shared_ips"]:
+            detail.write(line, 0, item["ip"])
+            detail.write(line, 1, "；".join(
+                "%s %s(%d 次提交)" % (u["username"], u["real_name"] or "", u["submission_count"])
+                for u in item["users"]))
+            line += 1
+        if not anomalies["shared_ips"]:
+            detail.write(line, 0, "无")
+            line += 1
+
+        line += 1
+        section("名单外提交")
+        for item in outsiders:
+            detail.write(line, 0, item["username"])
+            detail.write(line, 1, item["real_name"] or "")
+            detail.write(line, 2, item["submission_count"])
+            detail.write(line, 3, cst_str(item["_first"]))
+            detail.write(line, 4, cst_str(item["_last"]))
+            line += 1
+        if not outsiders:
+            detail.write(line, 0, "无")
+
+        workbook.close()
+        response = HttpResponse(
+            out.getvalue(),
+            content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+        response["Content-Disposition"] = \
+            "attachment; filename=exam-dashboard-%s.xlsx" % contest.id
+        return response
 
     def get(self, request):
         contest_id = request.GET.get("contest_id")
@@ -253,8 +378,12 @@ class ExamDashboardAPI(APIView):
                 "roster_configured": False,
                 "roster_count": 0,
                 "unknown": [],
-                "summary": {"total": 0, "entered": entered, "submitted": submitted,
-                            "ac_users": 0, "avg_score": 0},
+                "summary": {"total": 0, "entered": entered, "not_entered": 0,
+                            "submitted": submitted, "unsubmitted": 0,
+                            "ac_users": 0, "avg_score": 0,
+                            "ip_changed": 0, "shared_ip_pairs": 0,
+                            "outsider_submissions": submitted},
+                "anomalies": {"ip_changed": [], "shared_ips": [], "outsiders": []},
                 "rows": [], "total": 0, "page": 1, "limit": 50,
             })
 
@@ -267,18 +396,33 @@ class ExamDashboardAPI(APIView):
         parts = {
             p["user_id"]: p for p in ContestParticipation.objects.filter(
                 contest=contest, user_id__in=user_ids
-            ).values("user_id", "last_enter_time", "enter_count", "has_submission",
-                     "submission_number", "accepted_number", "total_score")
+            ).values("user_id", "first_ip", "last_ip", "first_enter_time", "last_enter_time",
+                     "enter_count", "has_submission", "submission_number",
+                     "accepted_number", "total_score")
         }
-        subs = {
-            s["user_id"]: s for s in Submission.objects.filter(
-                contest=contest, user_id__in=user_ids
-            ).values("user_id").annotate(
-                cnt=Count("id"),
-                ac=Count("id", filter=Q(result=JudgeStatus.ACCEPTED)),
-                last=Max("create_time"),
-            )
-        }
+
+        # 每条提交的 IP / 时间 / 结果一次性取出，按 user 聚合（避免 N+1）。
+        by_user = {}
+        for user_id, ip, create_time, result in (
+                Submission.objects.filter(contest=contest, user_id__in=user_ids)
+                .order_by("user_id", "create_time", "id")
+                .values_list("user_id", "ip", "create_time", "result")):
+            info = by_user.setdefault(user_id, {
+                "ips": [], "first_ip": None, "first_time": None,
+                "last_ip": None, "last_time": None, "count": 0, "accepted": 0,
+            })
+            info["count"] += 1
+            if result == JudgeStatus.ACCEPTED:
+                info["accepted"] += 1
+            ip = (ip or "").strip()
+            if ip and ip not in info["ips"]:
+                info["ips"].append(ip)
+            if create_time:
+                if info["first_time"] is None or create_time < info["first_time"]:
+                    info["first_time"], info["first_ip"] = create_time, ip
+                if info["last_time"] is None or create_time >= info["last_time"]:
+                    info["last_time"], info["last_ip"] = create_time, ip
+
         if contest.rule_type == ContestRuleType.OI:
             rank_model = OIContestRank
             rank_fields = ("user_id", "total_score", "submission_number")
@@ -290,46 +434,230 @@ class ExamDashboardAPI(APIView):
                 contest=contest, user_id__in=user_ids
             ).values(*rank_fields)
         }
+        # OI「按总分」与排名页同一套并列规则：总分↓ → 完成时间↑ → 提交次数↑ → user_id↑。
+        # 完成时间 = 累计最高分首次达到最终总分的时刻（见 rank_utils.compute_oi_finish_times）。
+        is_oi = contest.rule_type == ContestRuleType.OI
+        finish_info = compute_oi_finish_times(contest) if is_oi else {}
 
         all_rows = []
         for u in users:
             part = parts.get(u.id)
-            sub = subs.get(u.id)
+            sub = by_user.get(u.id)
             rank = ranks.get(u.id)
-            sub_cnt = sub["cnt"] if sub else 0
-            ac_cnt = sub["ac"] if sub else 0
+            sub_cnt = sub["count"] if sub else 0
+            ac_cnt = sub["accepted"] if sub else 0
+
+            ip_list = list(sub["ips"]) if sub else []
+            for ip in ((part or {}).get("first_ip"), (part or {}).get("last_ip")):
+                ip = (ip or "").strip()
+                if ip and ip not in ip_list:
+                    ip_list.append(ip)
+
+            first_candidates, last_candidates = [], []
+            if sub and sub["first_time"] and sub["first_ip"]:
+                first_candidates.append((sub["first_time"], sub["first_ip"]))
+            if sub and sub["last_time"] and sub["last_ip"]:
+                last_candidates.append((sub["last_time"], sub["last_ip"]))
+            if part and part["first_ip"] and part["first_enter_time"]:
+                first_candidates.append((part["first_enter_time"], part["first_ip"]))
+            if part and part["last_ip"] and part["last_enter_time"]:
+                last_candidates.append((part["last_enter_time"], part["last_ip"]))
+            first_ip = min(first_candidates)[1] if first_candidates else None
+            last_ip = max(last_candidates)[1] if last_candidates else None
+
             if sub_cnt:
                 status = "submitted"
             elif part:
                 status = "entered"
             else:
                 status = "not_started"
+
             last_times = []
-            if sub and sub["last"]:
-                last_times.append(sub["last"])
+            if sub and sub["last_time"]:
+                last_times.append(sub["last_time"])
             if part and part["last_enter_time"]:
                 last_times.append(part["last_enter_time"])
             last_activity = max(last_times) if last_times else None
+
+            if rank is not None and "total_score" in rank:
+                total_score = rank["total_score"] or 0
+            elif part:
+                total_score = part["total_score"] or 0
+            else:
+                total_score = 0
+
             try:
                 real_name = u.userprofile.real_name or ""
             except Exception:
                 real_name = ""
+
+            finish = finish_info.get(u.id) if is_oi else None
             all_rows.append({
+                "user_id": u.id,
                 "username": u.username,
                 "real_name": real_name,
                 "status": status,
+                "first_ip": first_ip,
+                "last_ip": last_ip,
+                "ip_list": ip_list,
+                "distinct_ip_count": len(ip_list),
+                "ip_changed": len(ip_list) > 1,
+                "shared_ip_with": [],
+                "enter_count": part["enter_count"] if part else 0,
+                "first_enter_time": part["first_enter_time"] if part else None,
+                "last_enter_time": part["last_enter_time"] if part else None,
                 "submission_count": sub_cnt,
                 "accepted_count": ac_cnt,
-                "total_score": (rank.get("total_score", 0) if rank
-                                else (part["total_score"] if part else 0)),
-                "last_activity": last_activity.isoformat() if last_activity else None,
+                "total_score": total_score,
+                "finish_time": finish[0] if finish else None,
+                "elapsed_seconds": finish[1] if finish else None,
+                "first_submit_time": sub["first_time"] if sub else None,
+                "last_submit_time": sub["last_time"] if sub else None,
+                "last_activity": last_activity,
             })
 
+        # 同 IP：IP → 名单内使用它的考生。只提示「疑似同网络」，不作作弊结论。
+        ip_users = {}
+        for row in all_rows:
+            for ip in row["ip_list"]:
+                ip_users.setdefault(ip, []).append(row)
+        pairs = set()
+        for ip, rows in ip_users.items():
+            usernames = sorted({r["username"] for r in rows})
+            for i in range(len(usernames)):
+                for j in range(i + 1, len(usernames)):
+                    pairs.add((usernames[i], usernames[j]))
+        for row in all_rows:
+            seen, shared = set(), []
+            for ip in row["ip_list"]:
+                for other in ip_users[ip]:
+                    if other["username"] == row["username"] or other["username"] in seen:
+                        continue
+                    seen.add(other["username"])
+                    shared.append({
+                        "username": other["username"],
+                        "real_name": other["real_name"],
+                        "ip": ip,
+                        "submission_count": other["submission_count"],
+                    })
+            row["shared_ip_with"] = shared[:5]
+
+        # 名单外提交（v1.1 起已禁止名单外进入，这里用于复核历史场次）。
+        outsider_rows = list(
+            Submission.objects.filter(contest=contest)
+            .exclude(user_id__in=user_ids)
+            .exclude(user_id__in=User.objects.filter(
+                admin_type__in=[AdminType.ADMIN, AdminType.SUPER_ADMIN]).values("id"))
+            .values("username")
+            .annotate(cnt=Count("id"), first=Min("create_time"), last=Max("create_time"))
+            .order_by("-cnt"))
+        outsider_names = [o["username"] for o in outsider_rows if o["username"]]
+        outsider_profiles = {
+            item["username"]: item["userprofile__real_name"] or ""
+            for item in User.objects.filter(username__in=outsider_names)
+            .values("username", "userprofile__real_name")
+        }
+        outsiders = [{
+            "username": o["username"],
+            "real_name": outsider_profiles.get(o["username"], ""),
+            "submission_count": o["cnt"],
+            "first_submit_time": self._iso(o["first"]),
+            "last_submit_time": self._iso(o["last"]),
+            "_first": o["first"],
+            "_last": o["last"],
+        } for o in outsider_rows if o["username"]]
+
+        anomalies = {
+            "ip_changed": [{
+                "username": r["username"], "real_name": r["real_name"],
+                "ip_list": r["ip_list"],
+            } for r in all_rows if r["ip_changed"]],
+            "shared_ips": [{
+                "ip": ip,
+                "users": [{
+                    "username": u["username"], "real_name": u["real_name"],
+                    "submission_count": u["submission_count"],
+                } for u in rows],
+            } for ip, rows in sorted(ip_users.items(), key=lambda kv: -len(kv[1]))
+                if len({u["username"] for u in rows}) > 1],
+            "outsiders": [{k: v for k, v in o.items() if not k.startswith("_")}
+                          for o in outsiders],
+        }
+
         keyword = (request.GET.get("keyword") or "").strip().lower()
+        status_filter = (request.GET.get("status") or "").strip()
+        sort = (request.GET.get("sort") or "score").strip()
+
         filtered = all_rows
         if keyword:
-            filtered = [r for r in all_rows
-                        if keyword in r["username"].lower() or keyword in (r["real_name"] or "").lower()]
+            filtered = [
+                r for r in filtered
+                if keyword in r["username"].lower()
+                or keyword in (r["real_name"] or "").lower()
+                or any(keyword in ip.lower() for ip in r["ip_list"])]
+        if status_filter == "not_started":
+            filtered = [r for r in filtered if r["status"] == "not_started"]
+        elif status_filter == "entered":
+            filtered = [r for r in filtered if r["status"] == "entered"]
+        elif status_filter == "submitted":
+            filtered = [r for r in filtered if r["status"] == "submitted"]
+        elif status_filter == "unsubmitted":
+            filtered = [r for r in filtered if r["submission_count"] == 0]
+        elif status_filter == "anomaly":
+            filtered = [r for r in filtered if r["ip_changed"] or r["shared_ip_with"]]
+
+        def oi_rank_key(r):
+            """与 OI 排名页完全一致：总分↓ → 完成时间↑ → 提交次数↑ → user_id↑。"""
+            return (
+                -int(r["total_score"] or 0),
+                0 if r["finish_time"] else 1,           # 有完成时间的排前面
+                r["elapsed_seconds"] if r["finish_time"] else 0.0,
+                r["submission_count"],
+                r["user_id"],
+            )
+
+        if sort == "username":
+            filtered.sort(key=lambda r: r["username"])
+        elif sort == "activity":
+            filtered.sort(key=lambda r: (
+                r["last_activity"] is None,
+                -r["last_activity"].timestamp() if r["last_activity"] else 0,
+                r["username"]))
+        elif sort == "submissions":
+            filtered.sort(key=lambda r: (-r["submission_count"], r["username"]))
+        elif sort == "anomaly":
+            if is_oi:
+                filtered.sort(key=lambda r: (0 if (r["ip_changed"] or r["shared_ip_with"]) else 1,)
+                              + oi_rank_key(r))
+            else:
+                filtered.sort(key=lambda r: (
+                    0 if (r["ip_changed"] or r["shared_ip_with"]) else 1,
+                    -r["accepted_count"], r["username"]))
+        elif is_oi:
+            filtered.sort(key=oi_rank_key)
+        else:
+            filtered.sort(key=lambda r: (-r["accepted_count"], -r["total_score"], r["username"]))
+
+        entered = sum(1 for r in all_rows if r["status"] in ("entered", "submitted"))
+        submitted = sum(1 for r in all_rows if r["submission_count"] > 0)
+        ac_users = sum(1 for r in all_rows if r["accepted_count"] > 0)
+        avg_score = round(sum(r["total_score"] or 0 for r in all_rows) / len(all_rows), 2) \
+            if all_rows else 0
+        summary = {
+            "total": len(all_rows),
+            "entered": entered,
+            "not_entered": len(all_rows) - entered,
+            "submitted": submitted,
+            "unsubmitted": len(all_rows) - submitted,
+            "ac_users": ac_users,
+            "avg_score": avg_score,
+            "ip_changed": sum(1 for r in all_rows if r["ip_changed"]),
+            "shared_ip_pairs": len(pairs),
+            "outsider_submissions": sum(o["submission_count"] for o in outsiders),
+        }
+
+        if request.GET.get("download") in ("1", "true", "yes"):
+            return self._export_xlsx(contest, filtered, summary, anomalies, outsiders)
 
         total = len(filtered)
         try:
@@ -338,20 +666,42 @@ class ExamDashboardAPI(APIView):
         except (TypeError, ValueError):
             page, limit = 1, 50
         start = (page - 1) * limit
-        rows = filtered[start:start + limit]
 
-        entered = sum(1 for r in all_rows if r["status"] in ("entered", "submitted"))
-        submitted = sum(1 for r in all_rows if r["submission_count"] > 0)
-        ac_users = sum(1 for r in all_rows if r["accepted_count"] > 0)
-        avg_score = round(sum(r["total_score"] or 0 for r in all_rows) / len(all_rows), 2) if all_rows else 0
+        def public_row(r):
+            return {
+                "username": r["username"],
+                "real_name": r["real_name"],
+                "status": r["status"],
+                "first_ip": r["first_ip"],
+                "last_ip": r["last_ip"],
+                "ip_list": r["ip_list"],
+                "distinct_ip_count": r["distinct_ip_count"],
+                "ip_changed": r["ip_changed"],
+                "shared_ip_with": r["shared_ip_with"],
+                "enter_count": r["enter_count"],
+                "first_enter_time": self._iso(r["first_enter_time"]),
+                "last_enter_time": self._iso(r["last_enter_time"]),
+                "submission_count": r["submission_count"],
+                "accepted_count": r["accepted_count"],
+                "total_score": r["total_score"],
+                "finish_time": self._iso(r["finish_time"]),
+                "elapsed_seconds": r["elapsed_seconds"],
+                "first_submit_time": self._iso(r["first_submit_time"]),
+                "last_submit_time": self._iso(r["last_submit_time"]),
+                "last_activity": self._iso(r["last_activity"]),
+            }
+
+        rows = [public_row(r) for r in filtered[start:start + limit]]
         return self.success({
             "contest": {"id": contest.id, "title": contest.title, "is_exam": contest.is_exam},
             "exam_global": bool(contest.exam_global),
             "roster_configured": True,
             "roster_count": len(users),
             "unknown": unknown,
-            "summary": {"total": len(all_rows), "entered": entered, "submitted": submitted,
-                        "ac_users": ac_users, "avg_score": avg_score},
+            "summary": summary,
+            "anomalies": anomalies,
+            "sort": sort,
+            "status_filter": status_filter,
             "rows": rows, "total": total, "page": page, "limit": limit,
         })
 

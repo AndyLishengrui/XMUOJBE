@@ -18,7 +18,8 @@ from account.decorators import login_required, check_contest_permission, check_c
 from account.exam_lock import exam_user_allowed
 
 from utils.constants import ContestRuleType, ContestStatus, ContestType
-from ..models import ContestAnnouncement, Contest, OIContestRank, ACMContestRank, ContestParticipation
+from ..models import (ContestAnnouncement, Contest, OIContestRank, ACMContestRank,
+                      ContestParticipation, TeachingClass)
 from ..rank_utils import oi_rank_list
 from ..serializers import ContestAnnouncementSerializer
 from ..serializers import ContestSerializer, ContestPasswordVerifySerializer
@@ -70,7 +71,7 @@ class ContestAPI(APIView):
                 can_record = check_contest_password(session_pass, contest.password)
             if can_record:
                 try:
-                    ContestParticipation.mark_enter(request.user, contest)
+                    ContestParticipation.mark_enter(request.user, contest, ip=request.ip)
                     ContestParticipation.calibrate_once(request.user, contest)
                 except Exception:
                     pass
@@ -105,6 +106,21 @@ class ContestListAPI(APIView):
             contests = contests.filter(is_question_bank=False)
         elif category == "question_bank":
             contests = contests.filter(is_question_bank=True)
+        # 2026-12-09「我的实验」：教学班过滤。只对实验页生效，题库页保持公共。
+        # - 老师/管理员：自己创建的 + 挂在自己教学班下的（助教代建）；
+        # - 学生：自己教学班关联的实验 + 未指定教学班、但创建者是自己的任课老师的实验。
+        my = request.GET.get("my")
+        if my == "1" and request.user.is_authenticated and category != "question_bank":
+            if request.user.is_admin_role():
+                contests = contests.filter(
+                    Q(created_by=request.user) | Q(teaching_classes__teacher=request.user)
+                ).distinct()
+            else:
+                contests = contests.filter(
+                    Q(teaching_classes__students=request.user) |
+                    Q(teaching_classes__isnull=True,
+                      created_by__teaching_classes__students=request.user)
+                ).distinct()
         if rule_type:
             contests = contests.filter(rule_type=rule_type)
         if status:
@@ -163,6 +179,38 @@ class ContestTeacherListAPI(APIView):
         return self.success(data)
 
 
+class ContestMyInfoAPI(APIView):
+    """当前用户的任课关系（2026-12-09）。
+
+    前端用它决定「我的实验」的默认档位：
+    - 学生有教学班 → 默认 my=1；没有 → 回退显示全部 + 提示；
+    - 老师同样返回自己的教学班（可用于后台/提示）。
+    """
+
+    @login_required
+    def get(self, request):
+        classes = (TeachingClass.objects
+                   .filter(students=request.user, is_active=True)
+                   .select_related("teacher", "teacher__userprofile")
+                   .order_by("teacher_id", "name"))
+        data = []
+        for item in classes:
+            try:
+                real_name = item.teacher.userprofile.real_name or ""
+            except Exception:
+                real_name = ""
+            data.append({
+                "id": item.id,
+                "name": item.name,
+                "term": item.term or "",
+                "teacher": {
+                    "username": item.teacher.username,
+                    "real_name": real_name or item.teacher.username,
+                },
+            })
+        return self.success({"classes": data, "is_teacher": request.user.is_admin_role()})
+
+
 class ContestPasswordVerifyAPI(APIView):
     @validate_serializer(ContestPasswordVerifySerializer)
     @login_required
@@ -184,7 +232,7 @@ class ContestPasswordVerifyAPI(APIView):
         # https://docs.djangoproject.com/en/dev/topics/http/sessions/#when-sessions-are-saved
         request.session.modified = True
         try:
-            ContestParticipation.mark_enter(request.user, contest)
+            ContestParticipation.mark_enter(request.user, contest, ip=request.ip)
             ContestParticipation.calibrate_once(request.user, contest)
         except Exception:
             pass
@@ -207,7 +255,7 @@ class ContestAccessAPI(APIView):
         access = check_contest_password(session_pass, contest.password)
         if access:
             try:
-                ContestParticipation.mark_enter(request.user, contest)
+                ContestParticipation.mark_enter(request.user, contest, ip=request.ip)
                 ContestParticipation.calibrate_once(request.user, contest)
             except Exception:
                 pass
