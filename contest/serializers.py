@@ -104,6 +104,9 @@ class ACMContestRankSerializer(serializers.ModelSerializer):
 
 class OIContestRankSerializer(serializers.ModelSerializer):
     user = serializers.SerializerMethodField()
+    # 2026-12-09：OI 同分按完成时间排序，前端/导出直接展示
+    finish_time = serializers.SerializerMethodField()
+    elapsed_seconds = serializers.SerializerMethodField()
 
     class Meta:
         model = OIContestRank
@@ -115,6 +118,13 @@ class OIContestRankSerializer(serializers.ModelSerializer):
 
     def get_user(self, obj):
         return UsernameSerializer(obj.user, need_real_name=self.is_contest_admin).data
+
+    def get_finish_time(self, obj):
+        finish_time = getattr(obj, "oi_finish_time", None)
+        return finish_time.isoformat() if finish_time else None
+
+    def get_elapsed_seconds(self, obj):
+        return getattr(obj, "oi_elapsed_seconds", None)
 
 
 class ACMContesHelperSerializer(serializers.Serializer):

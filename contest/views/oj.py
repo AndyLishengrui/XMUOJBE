@@ -1,5 +1,7 @@
 import io
 
+import dateutil.parser
+import pytz
 import xlsxwriter
 from django.db.models import Count, Q
 from django.http import HttpResponse
@@ -17,6 +19,7 @@ from account.exam_lock import exam_user_allowed
 
 from utils.constants import ContestRuleType, ContestStatus, ContestType
 from ..models import ContestAnnouncement, Contest, OIContestRank, ACMContestRank, ContestParticipation
+from ..rank_utils import oi_rank_list
 from ..serializers import ContestAnnouncementSerializer
 from ..serializers import ContestSerializer, ContestPasswordVerifySerializer
 from ..serializers import OIContestRankSerializer, ACMContestRankSerializer
@@ -219,10 +222,8 @@ class ContestRankAPI(APIView):
                                                  user__is_disabled=False).\
                 select_related("user").order_by("-accepted_number", "total_time")
         else:
-            return OIContestRank.objects.filter(contest=self.contest,
-                                                user__admin_type=AdminType.REGULAR_USER,
-                                                user__is_disabled=False). \
-                select_related("user").order_by("-total_score")
+            # 2026-12-09：OI 同分按完成时间排序（总分↓ → 完成时间↑）
+            return oi_rank_list(self.contest)
 
     def column_string(self, n):
         string = ""
@@ -264,18 +265,30 @@ class ContestRankAPI(APIView):
             worksheet.write("B1", "班级") 
             if self.contest.rule_type == ContestRuleType.OI:
                 worksheet.write("E1", "总分")
+                worksheet.write("F1", "完成时间(CST)")
+                worksheet.write("G1", "用时(分钟)")
                 for item in range(contest_problems.count()):
-                    worksheet.write(self.column_string(6 + item) + "1", f"{contest_problems[item].title}")
+                    worksheet.write(self.column_string(8 + item) + "1", f"{contest_problems[item].title}")
+                cst = pytz.timezone("Asia/Shanghai")
                 for index, item in enumerate(data):
                     worksheet.write_string(index + 1, 0, str(item["user"]["id"]))
                     worksheet.write_string(index + 1, 2, item["user"]["username"])
                     worksheet.write_string(index + 1, 3, item["user"]["real_name"] or "")
-                    usera = User.objects.get(id=item["user"]["id"])                                       
-                    user = UserProfile.objects.get(user=usera) 
-                    worksheet.write_string(index + 1, 1, user.school or "")  
+                    usera = User.objects.get(id=item["user"]["id"])
+                    user = UserProfile.objects.get(user=usera)
+                    worksheet.write_string(index + 1, 1, user.school or "")
                     worksheet.write_string(index + 1, 4, str(item["total_score"]))
+                    finish_time = item.get("finish_time")
+                    if finish_time:
+                        finish_str = dateutil.parser.parse(finish_time).astimezone(cst).strftime("%Y-%m-%d %H:%M:%S")
+                    else:
+                        finish_str = ""
+                    elapsed = item.get("elapsed_seconds")
+                    elapsed_str = "%.1f" % (float(elapsed) / 60.0) if elapsed is not None else ""
+                    worksheet.write_string(index + 1, 5, finish_str)
+                    worksheet.write_string(index + 1, 6, elapsed_str)
                     for k, v in item["submission_info"].items():
-                        worksheet.write_string(index + 1, 5 + problem_ids.index(int(k)), str(v))
+                        worksheet.write_string(index + 1, 7 + problem_ids.index(int(k)), str(v))
             else:
                 worksheet.write("D1", "AC")
                 worksheet.write("E1", "Total Submission")
