@@ -1,0 +1,478 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>xmuoj 考试模式使用说明（任课老师版）</title>
+<style>
+  @page {
+    size: A4;
+    margin: 16mm 14mm 18mm 14mm;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    color: #1f2937;
+    font-family: "WenQuanYi Zen Hei", "Noto Sans CJK SC", "Microsoft YaHei", sans-serif;
+    font-size: 10.5pt;
+    line-height: 1.72;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+  /* 浏览器直接打开时也保持 A4 页边距；打印时由 @page 控制 */
+  @media screen {
+    html { background: #e8edf3; }
+    body {
+      max-width: 210mm;
+      margin: 14mm auto;
+      padding: 14mm;
+      background: #ffffff;
+      box-shadow: 0 3px 20px rgba(15, 23, 42, .14);
+      min-height: calc(100vh - 28mm);
+    }
+    .cover {
+      margin: -14mm -14mm 10mm -14mm;
+    }
+  }
+  @media screen and (max-width: 820px) {
+    body {
+      max-width: none;
+      margin: 0;
+      padding: 9mm;
+      box-shadow: none;
+    }
+    .cover {
+      margin: -9mm -9mm 8mm -9mm;
+      padding: 16mm 9mm 12mm 9mm;
+    }
+    .cards, .two-col {
+      display: block;
+    }
+    .card { margin-bottom: 3mm; }
+    .two-col > div { margin-bottom: 3mm; }
+  }
+  a { color: #1f5f99; text-decoration: none; }
+  .cover {
+    padding: 22mm 16mm 18mm 16mm;
+    margin: -16mm -14mm 10mm -14mm;
+    background: linear-gradient(135deg, #16324f 0%, #245a86 62%, #2e6da4 100%);
+    color: #ffffff;
+  }
+  .cover .kicker {
+    font-size: 9pt;
+    letter-spacing: 2px;
+    opacity: .82;
+    margin-bottom: 9mm;
+  }
+  .cover h1 {
+    font-size: 26pt;
+    line-height: 1.35;
+    margin: 0 0 4mm 0;
+    font-weight: 700;
+    letter-spacing: 1px;
+  }
+  .cover .subtitle {
+    font-size: 12pt;
+    opacity: .92;
+    margin-bottom: 12mm;
+  }
+  .cover .meta {
+    display: flex;
+    gap: 8mm;
+    flex-wrap: wrap;
+    font-size: 9.5pt;
+    opacity: .9;
+    border-top: 1px solid rgba(255,255,255,.28);
+    padding-top: 5mm;
+  }
+  .cover .meta b { font-weight: 700; }
+  .lead {
+    background: #eef5fc;
+    border-left: 4px solid #2e6da4;
+    border-radius: 4px;
+    padding: 5mm 6mm;
+    margin: 0 0 8mm 0;
+    color: #24445f;
+    font-size: 10.5pt;
+  }
+  .cards {
+    display: flex;
+    gap: 4mm;
+    margin: 0 0 8mm 0;
+  }
+  .card {
+    flex: 1;
+    border: 1px solid #d8e4ef;
+    border-radius: 6px;
+    padding: 4mm 4.5mm;
+    background: #fbfdff;
+    page-break-inside: avoid;
+  }
+  .card .no {
+    display: inline-block;
+    min-width: 7mm;
+    height: 7mm;
+    line-height: 7mm;
+    text-align: center;
+    border-radius: 50%;
+    background: #2e6da4;
+    color: #fff;
+    font-size: 8.5pt;
+    margin-right: 2mm;
+  }
+  .card h3 {
+    display: inline;
+    font-size: 11pt;
+    color: #16324f;
+    margin: 0;
+  }
+  .card p {
+    margin: 2mm 0 0 0;
+    font-size: 9.5pt;
+    color: #4b5563;
+    line-height: 1.65;
+  }
+  h2 {
+    font-size: 15pt;
+    color: #16324f;
+    margin: 8mm 0 3mm 0;
+    padding-bottom: 2mm;
+    border-bottom: 2px solid #dce8f3;
+    page-break-after: avoid;
+  }
+  h2 .num {
+    display: inline-block;
+    min-width: 8mm;
+    height: 8mm;
+    line-height: 8mm;
+    text-align: center;
+    border-radius: 3px;
+    background: #2e6da4;
+    color: #fff;
+    font-size: 10pt;
+    margin-right: 3mm;
+  }
+  h3 {
+    font-size: 11.5pt;
+    color: #245a86;
+    margin: 5mm 0 1.5mm 0;
+    page-break-after: avoid;
+  }
+  p { margin: 0 0 2.4mm 0; }
+  ul, ol { margin: 0 0 3mm 0; padding-left: 6mm; }
+  li { margin-bottom: 1.2mm; }
+  code {
+    font-family: "DejaVu Sans Mono", Menlo, Consolas, monospace;
+    background: #f1f5f9;
+    border: 1px solid #e2e8f0;
+    border-radius: 3px;
+    padding: 0 1.2mm;
+    font-size: 9pt;
+    color: #1f4e79;
+  }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    margin: 2mm 0 4mm 0;
+    font-size: 9.5pt;
+    page-break-inside: avoid;
+  }
+  th {
+    background: #eaf2fa;
+    color: #16324f;
+    text-align: left;
+    font-weight: 700;
+    padding: 2.2mm 3mm;
+    border: 1px solid #d8e4ef;
+  }
+  td {
+    padding: 2.2mm 3mm;
+    border: 1px solid #e1e9f1;
+    vertical-align: top;
+  }
+  tbody tr:nth-child(even) td { background: #fafcff; }
+  .note, .warn, .ok {
+    border-radius: 5px;
+    padding: 3.5mm 4.5mm;
+    margin: 3mm 0 4mm 0;
+    page-break-inside: avoid;
+    font-size: 9.8pt;
+  }
+  .note { background: #eef5fc; border-left: 4px solid #2e6da4; }
+  .warn { background: #fff7ed; border-left: 4px solid #d97706; color: #6b3d08; }
+  .ok { background: #effaf6; border-left: 4px solid #0f8a72; color: #0c5d4e; }
+  .label {
+    display: inline-block;
+    font-size: 8.5pt;
+    font-weight: 700;
+    letter-spacing: .5px;
+    margin-bottom: 1mm;
+    color: inherit;
+  }
+  .steps { counter-reset: step; margin: 2mm 0 4mm 0; }
+  .step {
+    position: relative;
+    padding-left: 9mm;
+    margin-bottom: 2.4mm;
+    page-break-inside: avoid;
+  }
+  .step::before {
+    counter-increment: step;
+    content: counter(step);
+    position: absolute;
+    left: 0;
+    top: .2mm;
+    width: 6mm;
+    height: 6mm;
+    border-radius: 50%;
+    background: #2e6da4;
+    color: #fff;
+    text-align: center;
+    line-height: 6mm;
+    font-size: 8.5pt;
+    font-weight: 700;
+  }
+  .q {
+    font-weight: 700;
+    color: #16324f;
+    margin: 3.5mm 0 1mm 0;
+  }
+  .nowrap { white-space: nowrap; }
+  .muted { color: #6b7280; }
+  .small { font-size: 9pt; }
+  .toc {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 1.5mm 6mm;
+    margin: 2mm 0 8mm 0;
+    padding: 4mm 5mm;
+    border: 1px solid #d8e4ef;
+    border-radius: 6px;
+    background: #fbfdff;
+    font-size: 9.5pt;
+    page-break-inside: avoid;
+  }
+  .toc div { color: #334155; }
+  .toc b { color: #2e6da4; margin-right: 2mm; }
+  .footer-note {
+    margin-top: 8mm;
+    padding-top: 3mm;
+    border-top: 1px solid #e5e7eb;
+    color: #6b7280;
+    font-size: 8.5pt;
+  }
+  .checklist {
+    border: 1px solid #d8e4ef;
+    border-radius: 6px;
+    padding: 4mm 5mm;
+    background: #fbfdff;
+    page-break-inside: avoid;
+  }
+  .checklist li { list-style: none; position: relative; padding-left: 6mm; }
+  .checklist li::before {
+    content: "";
+    position: absolute;
+    left: 0;
+    top: 1.2mm;
+    width: 3mm;
+    height: 3mm;
+    border: 1px solid #9fb6cc;
+    border-radius: 2px;
+    background: #fff;
+  }
+  .two-col { display: flex; gap: 6mm; }
+  .two-col > div { flex: 1; }
+  .page-break { page-break-before: always; }
+  @media print {
+    h2, h3 { break-after: avoid; }
+    .card, table, .note, .warn, .ok, .checklist { break-inside: avoid; }
+  }
+</style>
+</head>
+<body>
+
+<div class="cover">
+  <div class="kicker">XMUOJ · 内部使用 · 2026-12-09</div>
+  <h1>考试模式使用说明</h1>
+  <div class="subtitle">任课老师 / 监考老师版</div>
+  <div class="meta">
+    <span><b>管理后台：</b>https://xmuoj.com/admin/</span>
+    <span><b>适用：</b>拥有 admin 权限的教师账号</span>
+  </div>
+</div>
+
+<div class="lead">
+  这份说明覆盖一场考试从<strong>建比赛、填名单、考试中看看板</strong>到<strong>考后/紧急解锁</strong>的完整流程。
+  建议先通读“一页速览”，再按后面章节操作。
+</div>
+
+<div class="cards">
+  <div class="card">
+    <span class="no">1</span><h3>考试模式</h3>
+    <p>比赛打开「考试模式」，当前时间进入开始~结束区间后，系统自动进入考试状态。</p>
+  </div>
+  <div class="card">
+    <span class="no">2</span><h3>考试名单</h3>
+    <p>名单内学生进入考试模式；名单外学生正常使用 xmuoj。<strong>名单为空会锁定全部非管理员。</strong></p>
+  </div>
+  <div class="card">
+    <span class="no">3</span><h3>管理员豁免</h3>
+    <p>任课老师 / 监考老师的 admin 账号不受考试锁影响，可进后台管理和看看板。</p>
+  </div>
+</div>
+
+<div class="toc">
+  <div><b>01</b>登录与入口</div>
+  <div><b>05</b>考试结束 / 紧急处理</div>
+  <div><b>02</b>创建 / 设置一场考试</div>
+  <div><b>06</b>权限说明：为什么任课老师是 admin？</div>
+  <div><b>03</b>填写考试名单（支持 600+ 人）</div>
+  <div><b>07</b>注意事项</div>
+  <div><b>04</b>考试期间的「考试看板」</div>
+  <div><b>✓</b>考前 30 分钟快速检查</div>
+</div>
+
+<h2><span class="num">1</span>登录与入口</h2>
+<div class="steps">
+  <div class="step">浏览器打开 <code>https://xmuoj.com/admin/</code>。</div>
+  <div class="step">使用任课老师的 admin 账号登录。</div>
+  <div class="step">进入「Contest / 比赛」，新建或编辑本次考试比赛。</div>
+</div>
+<div class="note">
+  <span class="label">账号提醒</span>
+  admin 账号权限较大，请勿交给学生，也不要在学生机上登录。监考电脑只登录老师账号。
+</div>
+
+<h2 class="page-break"><span class="num">2</span>创建 / 设置一场考试</h2>
+<div class="steps">
+  <div class="step">填写比赛标题、开始时间、结束时间。</div>
+  <div class="step">按下方建议设置比赛选项，然后保存。</div>
+</div>
+
+<table>
+  <thead>
+    <tr><th style="width:30%">设置项</th><th>建议</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>赛制</td><td>OI（本次模拟/期末统一使用 OI）</td></tr>
+    <tr><td>比赛密码</td><td>设置考试进入密码；只发给考生，不要写进公开群公告</td></tr>
+    <tr><td>考试模式</td><td><strong>打开</strong>（保存后到时间自动生效）</td></tr>
+    <tr><td>参考题解 / 原题链接</td><td><strong>关闭</strong>（考试题不要提供题解和原题链接）</td></tr>
+    <tr><td>Allowed IP Ranges</td><td>如考场固定机房，填写考场 IP 段；可防止学生退出登录后从考场匿名访问题库</td></tr>
+    <tr><td>实时排名</td><td>按考试要求选择；希望隐藏排名/提交概况时关闭</td></tr>
+  </tbody>
+</table>
+
+<h3>添加考试题目</h3>
+<ul>
+  <li>在比赛题目列表中添加/克隆本次考题，建议使用<strong>新的比赛题目</strong>，不要直接复用公共题库题；</li>
+  <li>提交语言只保留 <strong>Python3</strong>；</li>
+  <li>考试题不要设置提示、参考题解、原题链接、代码模板；</li>
+  <li>测试数据由出题老师提前准备；</li>
+  <li>保存后，如果考试已经在时间窗口内，名单内学生的限制会很快生效；如果还没到开始时间，到点自动生效。</li>
+</ul>
+
+<h2><span class="num">3</span>填写考试名单（支持 600+ 人）</h2>
+<p>比赛编辑页 → 打开「考试模式」→「考试名单」管理器。</p>
+
+<table>
+  <thead>
+    <tr><th style="width:22%">操作</th><th>说明</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>批量导入（推荐）</td><td>从教务 Excel 复制「学号 + 姓名」两列，直接粘贴；或上传 CSV/TXT。系统只取每行第一列（学号），表头自动忽略，未知账号会列出并跳过。</td></tr>
+    <tr><td>搜索添加</td><td>按学号/姓名搜索普通学生账号，勾选后批量加入。</td></tr>
+    <tr><td>移除</td><td>名单表格每行「移除」；也可「清空」整份名单。</td></tr>
+    <tr><td>查看</td><td>分页表格显示学号、姓名，支持按学号/姓名筛选；600 人也能顺畅翻页。</td></tr>
+  </tbody>
+</table>
+
+<div class="warn">
+  <span class="label">一定要填名单</span>
+  名单只认<strong>学号 / 用户名</strong>，<strong>不认姓名</strong>；名单为空会锁定
+  <strong>全部非管理员学生</strong>，容易误伤其他课程。<code>.xlsx</code> 请粘贴两列或另存为
+  <code>.csv</code>；保存时会校验学号，填错会报错。
+</div>
+
+<h2><span class="num">4</span>考试期间的「考试看板」</h2>
+<p>入口：后台「比赛列表」→ 找到考试比赛 → 点击 <strong>Exam Dashboard</strong> 图标；
+或访问 <code class="nowrap">/admin/contest/&lt;比赛ID&gt;/dashboard</code>。</p>
+
+<table>
+  <thead>
+    <tr><th style="width:30%">区域</th><th>内容</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>顶部统计</td><td>名单人数、已进入、已提交、有 AC、平均总分</td></tr>
+    <tr><td>学生明细</td><td>学号、姓名、状态（未进入 / 已进入 / 已提交）、提交数、AC 数、总分、最后活动时间</td></tr>
+    <tr><td>操作</td><td>按学号/姓名搜索、分页、每 15 秒自动刷新</td></tr>
+  </tbody>
+</table>
+
+<ul>
+  <li><strong>已进入</strong>：访问过比赛页；</li>
+  <li><strong>已提交</strong>：至少提交过一次；</li>
+  <li>xmuoj 没有「点击交卷」按钮，比赛结束停止提交即视为交卷；</li>
+  <li>看板<strong>不包含</strong>切屏、粘贴、换机等监考事件；需要这些请使用 py-exam。</li>
+</ul>
+
+<h2><span class="num">5</span>考试结束 / 紧急处理</h2>
+<div class="two-col">
+  <div class="ok">
+    <span class="label">正常结束</span>
+    到达结束时间后自动解除考试模式，导航与路由自动恢复，不需要手动操作。
+  </div>
+  <div class="warn">
+    <span class="label">需要提前解除</span>
+    比赛编辑页把结束时间改到过去，或关闭「考试模式」，保存即可。不需要重启服务，也不会删除任何提交或成绩。
+  </div>
+</div>
+<p class="small muted">紧急情况不要删除比赛、不要清空名单；先改时间或关闭开关，再排查原因。</p>
+
+<h3>考前 30 分钟快速检查</h3>
+<div class="checklist">
+  <ul>
+    <li>考试名单人数正确，名单内学生用学号能搜到；</li>
+    <li>比赛开始/结束时间、密码正确；</li>
+    <li>考试题可见、仅 Python3、无题解/原题链接；</li>
+    <li>用一个名单内账号和一个名单外账号各登录一次，确认前者进入考试、后者正常；</li>
+    <li>打开 Exam Dashboard，确认名单人数与统计显示正常。</li>
+  </ul>
+</div>
+
+<h2 class="page-break"><span class="num">6</span>权限说明：为什么任课老师是 admin？</h2>
+
+<div class="q">为什么老师账号是 admin？</div>
+<p>教师账号在 xmuoj 里本来就是 admin 类型。考试锁只锁「非管理员学生」，admin / 教师自动豁免，
+否则老师自己也会被锁，无法管理考试、查看看板和监考。</p>
+
+<div class="q">admin 是不是能改任何人的比赛？</div>
+<p>不是。比赛只有<strong>创建者</strong>或 <strong>superadmin</strong> 能编辑；其他 admin 在后台列表里
+看不到别人的比赛。考试负责人请用创建者账号管理。</p>
+
+<div class="q">多位老师需要共同管理同一场考试怎么办？</div>
+<p>当前没有「共同负责人」字段。需要由 <strong>superadmin</strong> 操作，或使用统一的考试负责人账号。
+<strong>不要把个人密码发给学生。</strong></p>
+
+<div class="q">老师用普通学生账号登录会怎样？</div>
+<p>会被考试模式锁住。监考请使用 admin 账号。</p>
+
+<div class="q">名单为空会怎样？</div>
+<p>考试窗口内锁定全部非管理员学生。这是为了兼容旧行为并保证安全，所以正式考试必须填写名单。</p>
+
+<h2><span class="num">7</span>注意事项</h2>
+<ul>
+  <li>admin 账号权限较大，请勿交给学生或在学生机上登录；</li>
+  <li>考试密码只发给考生；老师不要用自己账号替学生做题；</li>
+  <li>名单外学生、其他课程学生正常使用 xmuoj；</li>
+  <li>考试期间如果还有别的课程要用 xmuoj，务必提前确认考试名单填写正确；</li>
+  <li>需要切屏/粘贴/换机监考事件，请使用 py-exam，而不是 xmuoj 看板。</li>
+</ul>
+
+<div class="footer-note">
+  xmuoj 考试模式 · 任课老师版 · 2026-12-09<br>
+  如遇后台异常或权限问题，请联系平台管理员。
+</div>
+
+</body>
+</html>
