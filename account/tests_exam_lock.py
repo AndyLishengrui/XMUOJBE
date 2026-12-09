@@ -27,6 +27,7 @@ class ExamLockMiddlewareTest(APITestCase):
             visible=True,
             real_time_rank=False,
             is_exam=True,
+            exam_users=[self.regular.username],
         )
         # setUp 里的 client.login 可能已在考试创建前把空考试列表缓存了
         cache.delete(ACTIVE_EXAM_CACHE_KEY)
@@ -129,7 +130,12 @@ class ExamLockMiddlewareTest(APITestCase):
         self.assertTrue(mode["locked"])
         self.assertEqual(mode["contest_id"], self.exam.id)
 
-    def test_anonymous_blocked_from_data_but_can_read_website(self):
+    def test_global_mode_anonymous_blocked_from_data_but_can_read_website(self):
+        # 全站锁定模式：匿名数据 API 全封；站点配置仍可读
+        self.exam.exam_users = []
+        self.exam.exam_global = True
+        self.exam.save(update_fields=["exam_users", "exam_global"])
+        cache.delete(ACTIVE_EXAM_CACHE_KEY)
         self.client.logout()
         resp = self.client.get(self.reverse("contest_api"), {"id": self.exam.id})
         self.assertEqual(resp.data["error"], "exam-locked")
@@ -137,6 +143,106 @@ class ExamLockMiddlewareTest(APITestCase):
         resp = self.client.get(self.reverse("website_info_api"))
         self.assertSuccess(resp)
         self.assertFalse(resp.data["data"]["exam_mode"]["locked"])
+
+    def test_empty_roster_without_global_does_not_lock(self):
+        # 空名单 + 未开全站：不锁任何人（学生/匿名都正常）
+        self.exam.exam_users = []
+        self.exam.exam_global = False
+        self.exam.save(update_fields=["exam_users", "exam_global"])
+        cache.delete(ACTIVE_EXAM_CACHE_KEY)
+
+        self._as_student()
+        resp = self.client.get(self.reverse("submission_list_api"), {"limit": 20})
+        self.assertSuccess(resp)
+        resp = self.client.get(self.reverse("website_info_api"))
+        self.assertSuccess(resp)
+        self.assertFalse(resp.data["data"]["exam_mode"]["locked"])
+
+        self.client.logout()
+        resp = self.client.get(self.reverse("problem_api"), {"limit": 20})
+        self.assertSuccess(resp)
+
+    def test_non_roster_student_cannot_access_exam(self):
+        other = self.create_user("other_course2", "other_course2_123", login=False)
+        self.assertIsNotNone(other)
+        self.client.logout()
+        self.client.login(username="other_course2", password="other_course2_123")
+        cache.delete(ACTIVE_EXAM_CACHE_KEY)
+
+        resp = self.client.get(self.reverse("contest_api"), {"id": self.exam.id})
+        self.assertEqual(resp.data["data"], "你不在本场考试名单中")
+
+        resp = self.client.get(self.reverse("contest_problem_api"), {"contest_id": self.exam.id})
+        self.assertEqual(resp.data["data"], "你不在本场考试名单中")
+
+        resp = self.client.post(self.reverse("contest_password_api"),
+                                data={"contest_id": self.exam.id, "password": "exam123"},
+                                format="json")
+        self.assertEqual(resp.data["data"], "你不在本场考试名单中")
+
+    def test_global_mode_locks_all_non_admins(self):
+        self.exam.exam_users = []
+        self.exam.exam_global = True
+        self.exam.save(update_fields=["exam_users", "exam_global"])
+        cache.delete(ACTIVE_EXAM_CACHE_KEY)
+
+        self._as_student()
+        resp = self.client.get(self.reverse("submission_list_api"), {"limit": 20})
+        self.assertEqual(resp.data["error"], "exam-locked")
+        # 仍然是本场考试（全站模式放行所有登录用户）
+        resp = self.client.get(self.reverse("contest_api"), {"id": self.exam.id})
+        self.assertSuccess(resp)
+
+    def test_cross_exam_isolation(self):
+        other_user = self.create_user("exam2_student", "exam2_student_123", login=False)
+        exam2 = Contest.objects.create(
+            title="第二场考试", description="", created_by=self.admin,
+            start_time=now() - timedelta(minutes=5), end_time=now() + timedelta(hours=1),
+            rule_type=ContestRuleType.ACM, password="exam456", allowed_ip_ranges=[],
+            visible=True, real_time_rank=False, is_exam=True,
+            exam_users=[other_user.username],
+        )
+        cache.delete(ACTIVE_EXAM_CACHE_KEY)
+
+        # student_lock 是 exam1 的人：不能看 exam2
+        self._as_student()
+        resp = self.client.get(self.reverse("contest_api"), {"id": exam2.id})
+        self.assertEqual(resp.data["error"], "exam-locked")
+        resp = self.client.get(self.reverse("contest_problem_api"), {"contest_id": exam2.id})
+        self.assertEqual(resp.data["error"], "exam-locked")
+
+        # 自己的 exam1 仍可访问
+        resp = self.client.get(self.reverse("contest_api"), {"id": self.exam.id})
+        self.assertSuccess(resp)
+
+    def test_exam_admin_validation(self):
+        from contest.views.admin import ContestAPI
+
+        class Req:
+            pass
+
+        req = Req()
+        req.user = self.admin
+        base = {"is_exam": True, "visible": True, "exam_users": [], "exam_global": False}
+
+        self.assertIn("考试名单不能为空",
+                      ContestAPI._check_exam_users(dict(base), req))
+        # 不可见（草稿）允许空名单
+        self.assertIsNone(
+            ContestAPI._check_exam_users(dict(base, visible=False), req))
+        # 非超管不能开全站
+        self.assertIn("只有超级管理员",
+                      ContestAPI._check_exam_users(dict(base, exam_global=True), req))
+
+        # 超管可以开全站
+        root = self.create_super_admin("root_exam", "root_exam_123", login=False)
+        req.user = root
+        self.assertIsNone(
+            ContestAPI._check_exam_users(dict(base, exam_global=True), req))
+        # 全站锁定只能用于考试
+        self.assertIn("只能用于考试场",
+                      ContestAPI._check_exam_users(
+                          dict(base, is_exam=False, exam_global=True), req))
 
     def test_old_submission_detail_blocked(self):
         from copy import deepcopy

@@ -2,10 +2,16 @@
 考试模式（Exam Lockdown）。
 
 考试窗口 = is_exam=True 且 visible 且 start_time <= now <= end_time 的比赛。
-窗口内，所有已登录的非管理员用户被锁定：
-- 只能访问本场考试相关 API；
+窗口内，**名单内的**已登录非管理员用户被锁定：
+- 只能访问覆盖自己的那一场考试 API；
 - 历史提交、全局题库、往期比赛、题解/教练报告等全部拒绝。
-匿名用户也会被封禁数据类 API，防止退出登录后翻题库。
+匿名用户：仅在「全站锁定」考试开启时封禁数据 API；名单模式的匿名请求只按
+allowed_ip_ranges 封（需配置）。
+
+名单语义（2026-12-09 起）：
+- exam_users 非空  → 只锁名单内用户；
+- exam_users 为空  → **不锁任何人**（不再隐式锁全站）；
+- exam_global=True → 全站锁定，锁所有非管理员（仅超级管理员可开）。
 
 状态缓存 10 秒；考试结束后自动失效，无需人工开关。
 紧急关闭：后台把 end_time 改到过去，或取消 is_exam，≤10 秒生效。
@@ -54,6 +60,7 @@ def _exam_row(exam):
         "end_time": exam.end_time,
         "allowed_ip_ranges": list(exam.allowed_ip_ranges or []),
         "exam_users": [str(u).strip() for u in (exam.exam_users or []) if str(u).strip()],
+        "global": bool(getattr(exam, "exam_global", False)),
     }
 
 
@@ -70,7 +77,8 @@ def get_active_exams():
             visible=True,
             start_time__lte=now(),
             end_time__gte=now(),
-        ).order_by("end_time").only("id", "title", "end_time", "allowed_ip_ranges", "exam_users")
+        ).order_by("end_time").only(
+            "id", "title", "end_time", "allowed_ip_ranges", "exam_users", "exam_global")
     )
     rows = [_exam_row(e) for e in exams]
     # 空结果只缓存 2 秒：考试开始/结束后尽快切换状态，又不至于每个请求都查库
@@ -92,12 +100,40 @@ def is_exam_admin(user):
 
 
 def _exam_covers_user(exam, user):
-    """考试名单为空 = 全部非管理员；非空 = 只匹配学号/用户名。"""
-    names = exam.get("exam_users") or []
-    if not names:
+    """是否进入考试锁。
+
+    - 全站模式（global）= 所有非管理员；
+    - 名单非空 = 只匹配学号/用户名；
+    - 名单为空且非全站 = **不锁任何人**（2026-12-09 起，空名单不再隐式锁全站）。
+    """
+    if exam.get("global"):
         return True
-    tokens = {str(n).strip() for n in names if str(n).strip()}
+    tokens = {str(n).strip() for n in (exam.get("exam_users") or []) if str(n).strip()}
+    if not tokens:
+        return False
     return user.username in tokens or str(user.id) in tokens
+
+
+def exam_user_allowed(contest, user):
+    """非管理员是否可以访问这场考试（contest / problem / submission 入口统一校验）。
+
+    - 非考试场：恒 True；
+    - 考试管理员：放行；
+    - 全站模式：放行所有已登录用户；
+    - 名单模式：只放行 exam_users 内的 username/uid；
+    - 空名单且非全站：拒绝所有非管理员（考试必须先填名单，或由超管开全站）。
+    """
+    if not getattr(contest, "is_exam", False):
+        return True
+    if not getattr(user, "is_authenticated", False):
+        return False
+    # 管理员/教师与比赛管理员一致放行（与考试锁对 admin 的豁免保持同口径）
+    if user.is_contest_admin(contest) or user.is_admin_role():
+        return True
+    if getattr(contest, "exam_global", False):
+        return True
+    tokens = {str(n).strip() for n in (contest.exam_users or []) if str(n).strip()}
+    return bool(tokens) and (user.username in tokens or str(user.id) in tokens)
 
 
 def get_exam_for_user(user):
@@ -118,13 +154,14 @@ def user_is_locked(user):
 def anonymous_is_locked(request):
     """匿名请求是否要被考试锁拦截。
 
-    - 任一场考试名单为空（全站模式）→ 所有匿名数据 API 封禁；
-    - 全部考试都有名单 → 只封考场 IP 的匿名请求（需配置 allowed_ip_ranges）。
+    - 任一场考试开了「全站锁定」→ 所有匿名数据 API 封禁；
+    - 名单模式的考试 → 只封考场 IP 的匿名请求（需配置 allowed_ip_ranges）；
+    - 空名单且未开全站的考试：不封任何匿名请求（也不锁任何学生）。
     """
     exams = get_active_exams()
     if not exams:
         return False
-    if any(not (exam.get("exam_users") or []) for exam in exams):
+    if any(exam.get("global") for exam in exams):
         return True
     return is_exam_ip(client_ip(request), exams)
 
@@ -199,23 +236,26 @@ def _contest_id_of(request, path):
 
 
 def allowed_for_locked_user(request):
-    """锁定的已登录用户是否放行当前请求。"""
+    """锁定的已登录用户是否放行当前请求。
+
+    ⚠️ 只能访问**覆盖自己的那一场**考试；同时进行多场考试时，A 场学生不能串到 B 场
+    （2026-12-09 修正：以前用的是全部 active exam ids）。
+    """
     path = request.path_info.rstrip("/")
-    active_ids = set(get_active_exam_ids())
-    if not active_ids:
+    exam = get_exam_for_user(request.user)
+    if exam is None:
         return True
+    own_id = exam["id"]
 
     # 本场考试详情 / 密码 / 题目 / 公告 / 提交 / 运行
     if path == "/api/contest":
-        cid = _contest_id_of(request, path)
-        return cid in active_ids
+        return _contest_id_of(request, path) == own_id
 
     if path in EXAM_SCOPED_PATHS:
         # 只查看我们自己的提交详情：本场考试之外的在 SubmissionAPI.get 里再拦截
         if path == "/api/submission" and request.method == "GET":
             return True
-        cid = _contest_id_of(request, path)
-        return cid in active_ids
+        return _contest_id_of(request, path) == own_id
 
     return path in GENERAL_ALLOWED_PATHS
 

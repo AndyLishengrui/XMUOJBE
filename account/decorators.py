@@ -120,6 +120,11 @@ def check_contest_permission(check_type="details"):
             if user.is_contest_admin(self.contest):
                 return func(*args, **kwargs)
 
+            # 考试场：名单外学生不能访问（全站模式/空名单规则见 exam_user_allowed）
+            from account.exam_lock import exam_user_allowed
+            if not exam_user_allowed(self.contest, user):
+                return self.error("你不在本场考试名单中")
+
             if self.contest.contest_type == ContestType.PASSWORD_PROTECTED_CONTEST:
                 # password error
                 if not check_contest_password(request.session.get(CONTEST_PASSWORD_SESSION_KEY, {}).get(self.contest.id), self.contest.password):

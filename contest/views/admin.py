@@ -40,13 +40,36 @@ ADMIN_CONTEST_ORDERING_FIELDS = {
 
 class ContestAPI(APIView):
     @staticmethod
-    def _check_exam_users(data):
-        """考试名单只认学号/用户名；必须真实存在，防止姓名/表头混进来后静默不生效。"""
-        if "exam_users" not in data:
-            return None
-        cleaned = sorted({str(u).strip() for u in (data.get("exam_users") or []) if str(u).strip()})
-        data["exam_users"] = cleaned
-        if not data.get("is_exam") or not cleaned:
+    def _check_exam_users(data, request, contest=None):
+        """考试名单只认学号/用户名；必须真实存在，防止姓名/表头混进来后静默不生效。
+
+        同时校验考试发布规则（2026-12-09）：
+        - 「全站锁定」exam_global 只有超级管理员能设/改；
+        - is_exam 且 visible 时，名单不能为空（除非开了全站锁定）——
+          空名单不再隐式锁全站，也不能在没名单的情况下对外发布考试。
+        """
+        if "exam_users" in data:
+            cleaned = sorted({str(u).strip() for u in (data.get("exam_users") or []) if str(u).strip()})
+            data["exam_users"] = cleaned
+        else:
+            cleaned = [str(u).strip() for u in ((contest.exam_users if contest else []) or [])
+                       if str(u).strip()]
+
+        # 有效值：PUT 允许缺省（沿用原值）
+        is_exam = data.get("is_exam", contest.is_exam if contest else False)
+        visible = data.get("visible", contest.visible if contest else True)
+        old_global = bool(contest.exam_global) if contest else False
+        exam_global = bool(data.get("exam_global", old_global))
+
+        if exam_global != old_global and not request.user.is_super_admin():
+            return "只有超级管理员可以修改「全站锁定」"
+        if exam_global and not is_exam:
+            return "「全站锁定」只能用于考试场（请先打开考试模式）"
+        if is_exam and visible and not exam_global and not cleaned:
+            return ("考试名单不能为空：请先填写考生名单，"
+                    "或由超级管理员开启「全站锁定」后再发布。")
+
+        if not is_exam or not cleaned:
             return None
         existing = set(User.objects.filter(username__in=cleaned).values_list("username", flat=True))
         unknown = [u for u in cleaned if u not in existing]
@@ -69,7 +92,7 @@ class ContestAPI(APIView):
                 ip_network(ip_range, strict=False)
             except ValueError:
                 return self.error(f"{ip_range} is not a valid cidr network")
-        err = self._check_exam_users(data)
+        err = self._check_exam_users(data, request)
         if err:
             return self.error(err)
         contest = Contest.objects.create(**data)
@@ -95,7 +118,7 @@ class ContestAPI(APIView):
                 ip_network(ip_range, strict=False)
             except ValueError:
                 return self.error(f"{ip_range} is not a valid cidr network")
-        err = self._check_exam_users(data)
+        err = self._check_exam_users(data, request, contest)
         if err:
             return self.error(err)
         if not contest.real_time_rank and data.get("real_time_rank"):
@@ -226,6 +249,7 @@ class ExamDashboardAPI(APIView):
             submitted = Submission.objects.filter(contest=contest).values("user_id").distinct().count()
             return self.success({
                 "contest": {"id": contest.id, "title": contest.title, "is_exam": contest.is_exam},
+                "exam_global": bool(contest.exam_global),
                 "roster_configured": False,
                 "roster_count": 0,
                 "unknown": [],
@@ -322,6 +346,7 @@ class ExamDashboardAPI(APIView):
         avg_score = round(sum(r["total_score"] or 0 for r in all_rows) / len(all_rows), 2) if all_rows else 0
         return self.success({
             "contest": {"id": contest.id, "title": contest.title, "is_exam": contest.is_exam},
+            "exam_global": bool(contest.exam_global),
             "roster_configured": True,
             "roster_count": len(users),
             "unknown": unknown,

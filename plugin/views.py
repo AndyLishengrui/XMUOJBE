@@ -49,6 +49,11 @@ class ContestAccessMixin(object):
         if user.is_contest_admin(contest):
             return None
 
+        # 考试场：名单外学生不能访问（全站模式/空名单规则见 exam_user_allowed）
+        from account.exam_lock import exam_user_allowed
+        if not exam_user_allowed(contest, user):
+            return self.error("你不在本场考试名单中")
+
         if contest.contest_type == ContestType.PASSWORD_PROTECTED_CONTEST:
             if not check_contest_password(contest_password, contest.password):
                 return self.error("Wrong password or password expired")

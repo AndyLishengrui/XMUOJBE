@@ -13,6 +13,7 @@ from utils.shortcuts import datetime2str, check_is_id
 from account.models import AdminType, User, UserProfile
 from account.models import AdminType
 from account.decorators import login_required, check_contest_permission, check_contest_password
+from account.exam_lock import exam_user_allowed
 
 from utils.constants import ContestRuleType, ContestStatus, ContestType
 from ..models import ContestAnnouncement, Contest, OIContestRank, ACMContestRank, ContestParticipation
@@ -54,6 +55,10 @@ class ContestAPI(APIView):
             contest = Contest.objects.get(id=id, visible=True)
         except Contest.DoesNotExist:
             return self.error("Contest does not exist")
+        if not exam_user_allowed(contest, request.user):
+            if not request.user.is_authenticated:
+                return self.error("Please login first.")
+            return self.error("你不在本场考试名单中")
         # Record entry for authenticated users when contest page is accessed.
         if request.user.is_authenticated:
             can_record = contest.contest_type == ContestType.PUBLIC_CONTEST or request.user.is_contest_admin(contest)
@@ -164,6 +169,8 @@ class ContestPasswordVerifyAPI(APIView):
             contest = Contest.objects.get(id=data["contest_id"], visible=True, password__isnull=False)
         except Contest.DoesNotExist:
             return self.error("Contest does not exist")
+        if not exam_user_allowed(contest, request.user):
+            return self.error("你不在本场考试名单中")
         if not check_contest_password(data["password"], contest.password):
             return self.error("Wrong password or password expired")
 
@@ -191,6 +198,8 @@ class ContestAccessAPI(APIView):
             contest = Contest.objects.get(id=contest_id, visible=True, password__isnull=False)
         except Contest.DoesNotExist:
             return self.error("Contest does not exist")
+        if not exam_user_allowed(contest, request.user):
+            return self.error("你不在本场考试名单中")
         session_pass = request.session.get(CONTEST_PASSWORD_SESSION_KEY, {}).get(contest.id)
         access = check_contest_password(session_pass, contest.password)
         if access:

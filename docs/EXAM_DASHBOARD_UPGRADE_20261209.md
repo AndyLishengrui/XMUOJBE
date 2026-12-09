@@ -1,0 +1,119 @@
+# xmuoj 考试看板升级设计（参考 py-exam Monitor）
+
+> 2026-12-09 研究稿。**考试（Contest 528）结束后实施**。本文只做设计，不改线上代码。
+
+## 1. 需求
+
+老师在考生看板里要看 **考生 IP 地址等关键信息**（IP 是否变化、是否同 IP 多账号、是否在
+校园网、最后活跃、进入/提交次数等），用于考试监考与异常排查。py-exam 已有成熟监控模块，
+xmuoj 现有考试看板只有「名单人数/进入/提交/AC/平均分」，**完全没有 IP**。
+
+## 2. py-exam Monitor 模块（已研究）
+
+路径：`frontend/src/views/admin/Monitor.vue`（看板）+ `SessionDetail.vue`（单考生详情），
+后端 `backend/app/routers/exams.py::monitor / live`、`routers/student.py::heartbeat / client_event`。
+
+### 2.1 实时监控页（Monitor.vue）
+
+- 刷新：监控数据 **5 秒**，预估分 **10 秒**。
+- 统计卡：考生总数 / 在线答题 / 离线 / 未开始 / 已交卷 / 异常标记 / 评测队列。
+- 筛选：学号、姓名、**IP** 关键字；机房、班级、教学班；点统计卡按状态过滤。
+- 看板视图：
+  - 题目热力图（作答人数、平均得分率，红→绿）；
+  - 预估得分率分布直方图；
+  - 考场座位图（`exam.settings.seat_map` = IP→机位；状态色、作答进度、预估分、异常/IP 变化描边）。
+- 列表视图列：学号、姓名、班级、机房、状态、已答、最后活跃、机位、
+  **IP（首次 / 当前，变化时橙字 `首次 → 当前`）**、**切屏次数**、**登录次数**、预估分、得分。
+- 操作：详情、允许换机、延时、标记/取消异常、收卷、全部收卷、发布通知。
+- 在线判定：**最近心跳 < 45 秒**为在线，否则离线。
+
+### 2.2 数据来源
+
+- `exam_sessions`：`first_ip`、`last_ip`、`login_count`、`focus_lost`、`flagged`、`note`、
+  `started_at/deadline/submitted_at/submit_reason/extra_minutes`。
+- 心跳（Redis `hb:{exam_id}`）：每 **15–20 秒**上报 `{t, q(当前题), n(已答), f(是否聚焦), ip}`。
+- 事件（hash 链、append-only，含 IP + UA）：`blur/focus/visibility_hidden/visibility_visible/
+  fullscreen_exit/paste/copy/offline/online`。
+- 单考生详情页：开始/截止/交卷/延时/首次 IP/最近 IP/登录次数/切屏次数 + 操作记录（IP、UA）。
+- 成绩 xlsx 导出：学号、姓名、班级、状态、总分、评分状态、交卷方式、交卷时间、**切屏次数、异常标记**、每题分。
+
+## 3. xmuoj 现状
+
+- 页面：`OnlineJudgeFE/src/pages/admin/views/contest/ExamDashboard.vue`
+  （路由 `exam-dashboard`，比赛列表里的仪表盘按钮进入；**15 秒**自动刷新）。
+- API：`contest/views/admin.py::ExamDashboardAPI`，`GET /api/admin/exam_dashboard?contest_id=`，
+  权限 `ensure_created_by`（任课老师本人 / 超管）。
+- 已有数据：
+  - 名单学生（`contest.exam_users`，非空时只列名单）；
+  - `ContestParticipation`：first/last_enter_time、**enter_count**、has_submission、计数；
+  - `submission`：数量、AC 数、最后提交时间；**每条提交都有 `ip`**
+    （`SessionRecordMiddleware` 每次请求刷新 `session["ip"]`，提交时写入，可信）；
+  - OI/ACM rank：总分/AC。
+- 现状列：学号、姓名、状态（未进入/已进入/已提交）、提交数、AC 数、总分、最后活动。
+- **缺口**：无 IP、无进入次数/首次进入时间展示、无 IP 变化/同 IP 检测、无导出、无状态筛选、
+  无在线状态/当前题/切屏（xmuoj 没有心跳）。
+
+## 4. 升级方案
+
+### Phase 1 —— 考试结束后即可做（不加表、不改判题，低风险）
+
+**后端 `ExamDashboardAPI` 扩展**（仍分页，避免一次全量）：
+
+1. 提交聚合（单次 SQL）：
+   - `first_submit_time`、`last_submit_time`、`submission_count`、`accepted_count`；
+   - 每条提交的 `ip`：按 user 取最早/最晚提交的 IP → `first_ip`、`last_ip`；
+   - `distinct_ip_count`、`ip_changed = first_ip != last_ip`；
+   - `ip_list`（去重，最多列 5 个）。
+2. 进入信息：`first_enter_time`、`last_enter_time`、`enter_count`（现已查询但未下发）。
+3. **同 IP 检测**：构建 IP→名单学生集合；下发 `shared_ip_with`（同 IP 的其他学号/姓名）
+   和汇总 `shared_ip_pairs`。
+4. **校内/校外标记（可选）**：在 `SysOptions` 加可配置 CIDR 列表（如厦大 `59.77.0.0/16`，
+   需老师确认后启用，不写死），下发 `campus` 布尔值。
+5. 汇总卡追加：`ip_changed_users`、`shared_ip_pairs`、`campus_users / off_campus_users`。
+6. 搜索关键字支持 **IP**；增加 `status` 筛选参数；增加 `download=xlsx` 导出（同列 + 首次/最近 IP）。
+7. 纯 Python 聚合对 59 人无所谓；若 458 人大名单，用 SQL/`values().distinct()` 聚合，避免 N+1。
+
+**前端 `ExamDashboard.vue`**：
+
+- 列：学号、姓名、状态、**首次 IP / 最近 IP（变化橙色 `a → b`）**、**IP 数**、
+  **进入次数**、提交数、AC 数、总分、首次提交、最后活动；
+- 搜索框支持 IP；状态卡片/下拉筛选；总分/最后活动可排序；
+- 新增「IP 异常」侧栏：IP 变化、同 IP 多账号、校外 IP（若启用 CIDR）；
+- 「导出 xlsx」按钮（直接调 `download=1`）；
+- 刷新保持 15 秒（可改 10 秒）。
+
+**验收**：用 Contest 528 数据核对——58 人单 IP；`36.249.176.18` 同时被
+王子含/朱皓宇使用应出现在「同 IP」提示；搜索该 IP 能筛出两人；导出列完整。
+
+### Phase 2 —— 可选，需迁移 + 前端心跳（与 py-exam 对齐）
+
+1. **进入即记 IP**（迁移 `contest.0017`）：`ContestParticipation` 加
+   `first_ip / last_ip / last_seen`；`mark_enter(user, contest, ip)` 在三处调用点传 `request.ip`。
+   → 未提交的学生也有 IP。
+2. **心跳**：新增 `POST /api/exam_heartbeat`（加入考试锁 `GENERAL_ALLOWED_PATHS`，仅本场名单用户），
+   Redis hash `exam:hb:{contest_id}` 存 `{t, qid, focused, ip}`，TTL 120s；
+   前端考试做题页每 20 秒上报当前题/聚焦状态。
+3. **切屏事件**：`visibilitychange` 上报，Redis 计数 `exam:focus:{contest}:{user}`，看板显示次数。
+4. **在线状态**：`now - t < 45s` 判在线（与 py-exam 一致）；显示当前题号。
+5. **被拦访问计数（可选）**：考试锁拒绝时 Redis 计数，看板显示「尝试翻页 N 次」。
+6. **座位图（可选）**：增加比赛级 `exam_seat_map`（IP→机位，或学号→机位），看板出座位图。
+7. **单考生抽屉（可选）**：该生提交时间线（时间/题目/结果/得分/IP），后续可加 UA/事件。
+
+> xmuoj 是 Django + Vue2 + iView，py-exam 是 FastAPI + Vue3 + Element Plus，
+> **不复制 UI 代码**，只复用信息架构与数据口径。
+
+## 5. 风险与口径
+
+- **隐私**：IP 属于个人信息，仅考试创建者/超管可见（沿用 `ensure_created_by`）；导出文件同样受限。
+- **误报**：校园 NAT、宿舍同路由会让多人同 IP，同 IP 只提示「疑似同网络」，不作作弊结论；
+  IP 变化（首次 ≠ 最近）才是更强信号。
+- **时区**：前端统一 `time.utcToLocal`；导出用 CST。
+- **日志**：现有 `exam_audit` 日志（`/data/log/exam_audit.log`）当前只记录了 10 月测试数据，
+  本次考试未配置 handler，**不能作为数据源**；Phase 2 计数要走 Redis/DB。
+
+## 6. 本次考试实测数据（2026-12-09，Contest 528）
+
+- 58 名提交者每人仅 1 个 IP（无 IP 变化）。
+- 网段分布：`59.77.42`（22 人）、`59.77.43`（14 人）＝厦大校园网；`36.249.176`（12）、
+  `112.48.20`（8）、`36.248.233`、`211.156.92`、`27.149.89` 各 1–12 人。
+- 同 IP 一例：`36.249.176.18` → 王子含 `22920262203643`、朱皓宇 `22920262203774`（各 5 次提交）。

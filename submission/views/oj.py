@@ -258,6 +258,16 @@ class RunCodeAPI(APIView):
         if not problem_id or not language or not code:
             return self.error("problem_id, language, and code are required")
 
+        if contest_id:
+            try:
+                contest = Contest.objects.get(id=contest_id, visible=True)
+            except Contest.DoesNotExist:
+                return self.error("Problem not found")
+            # 考试场：名单外学生不能用考试题调试（防止绕过题目入口）
+            from account.exam_lock import exam_user_allowed
+            if not exam_user_allowed(contest, request.user):
+                return self.error("你不在本场考试名单中")
+
         try:
             if contest_id:
                 problem = Problem.objects.get(id=problem_id, contest_id=contest_id, visible=True)
