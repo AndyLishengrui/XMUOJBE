@@ -140,6 +140,13 @@ class SubmissionAPI(APIView):
 
 class SubmissionListAPI(APIView):
     def get(self, request):
+        if not request.user.is_authenticated:
+            return self.error("Please login first")
+        bucket = TokenBucket(key="submission_list:user:%s" % request.user.id, redis_conn=cache,
+                             capacity=60, fill_rate=0.25, default_capacity=60)
+        can_consume, wait = bucket.consume()
+        if not can_consume:
+            return self.error("请求太频繁，请等待 %d 秒" % (int(wait) + 1))
         if not request.GET.get("limit"):
             return self.error("Limit is needed")
         if request.GET.get("contest_id"):
@@ -216,20 +223,26 @@ class SubmissionExistsAPI(APIView):
                                                       user_id=request.user.id).exists())
 import requests as _requests
 
+
+def _coach_problem_id(problem_id):
+    # problem_id 可能是数字ID，转为 _id 字符串
+    if problem_id and str(problem_id).isdigit():
+        try:
+            from problem.models import Problem
+            p = Problem.objects.get(id=int(problem_id))
+            return p._id
+        except Exception:
+            pass
+    return problem_id
+
+
 class CoachReportAPI(APIView):
+    @login_required
     def get(self, request):
-        problem_id = request.GET.get("problem_id")
+        problem_id = _coach_problem_id(request.GET.get("problem_id"))
         if not problem_id:
             return self.error("problem_id required")
         username = request.user.username
-        # problem_id 可能是数字ID，转为 _id 字符串
-        if problem_id.isdigit():
-            try:
-                from problem.models import Problem
-                p = Problem.objects.get(id=int(problem_id))
-                problem_id = p._id
-            except Exception:
-                pass
         try:
             resp = _requests.get(
                 f"http://172.18.0.1:5000/reports/{username}/{problem_id}",
@@ -244,11 +257,54 @@ class CoachReportAPI(APIView):
             return self.success(None)
 
 
+class CoachReportViewedAPI(APIView):
+    @login_required
+    def post(self, request):
+        problem_id = _coach_problem_id(request.data.get("problem_id"))
+        if not problem_id:
+            return self.error("problem_id required")
+        username = request.user.username
+        try:
+            _requests.post(
+                f"http://172.18.0.1:5000/reports/{username}/{problem_id}/viewed",
+                timeout=3
+            )
+        except Exception:
+            pass
+        return self.success()
+
+
+class CoachReportFeedbackAPI(APIView):
+    @login_required
+    def post(self, request):
+        problem_id = _coach_problem_id(request.data.get("problem_id"))
+        feedback = request.data.get("feedback")
+        if not problem_id:
+            return self.error("problem_id required")
+        if feedback not in ("like", "dislike"):
+            return self.error("feedback must be like or dislike")
+        username = request.user.username
+        try:
+            _requests.post(
+                f"http://172.18.0.1:5000/reports/{username}/{problem_id}/feedback",
+                json={"feedback": feedback},
+                timeout=5
+            )
+        except Exception:
+            return self.error("Failed to save feedback")
+        return self.success()
+
+
 class RunCodeAPI(APIView):
     """Debug endpoint: compile and run code, same flow as submit but returns result directly."""
 
     @login_required
     def post(self, request):
+        bucket = TokenBucket(key="run_code:user:%s" % request.user.id, redis_conn=cache,
+                             capacity=20, fill_rate=0.1, default_capacity=20)
+        can_consume, wait = bucket.consume()
+        if not can_consume:
+            return self.error("请求太频繁，请等待 %d 秒" % (int(wait) + 1))
         problem_id = request.data.get("problem_id")
         language = request.data.get("language")
         code = request.data.get("code")

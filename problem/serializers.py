@@ -211,6 +211,16 @@ class ProblemSerializer(ShowProblemLinksMixin, BaseProblemSerializer):
                    "spj_code", "spj_version", "spj_compile_ok", "show_links")
 
 
+class ProblemListSafeSerializer(serializers.ModelSerializer):
+    """匿名访问题目列表时只返回元数据，不包含题面/样例/提示。"""
+    tags = serializers.SlugRelatedField(many=True, slug_field="name", read_only=True)
+
+    class Meta:
+        model = Problem
+        fields = ("id", "_id", "title", "difficulty", "tags", "source",
+                  "rule_type", "submission_number", "accepted_number")
+
+
 class ProblemSafeSerializer(ShowProblemLinksMixin, BaseProblemSerializer):
     template = serializers.SerializerMethodField("get_public_template")
     hint = serializers.SerializerMethodField()

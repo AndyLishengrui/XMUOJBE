@@ -18,8 +18,10 @@ from submission.models import Submission, JudgeStatus
 from utils.constants import ContestRuleType
 from options.options import SysOptions
 from utils.api import APIView, validate_serializer, CSRFExemptAPIView
+from utils.cache import cache
 from utils.captcha import Captcha
 from utils.shortcuts import rand_str, img2base64, datetime2str
+from utils.throttling import TokenBucket
 from ..decorators import login_required
 from ..models import User, UserProfile, AdminType
 from ..serializers import (ApplyResetPasswordSerializer, ResetPasswordSerializer,
@@ -159,20 +161,54 @@ class CheckTFARequiredAPI(CSRFExemptAPIView):
         return self.success({"result": result})
 
 
+LOGIN_FAIL_USER_LIMIT = 6
+LOGIN_FAIL_IP_LIMIT = 120
+LOGIN_FAIL_TTL = 15 * 60
+
+
 class UserLoginAPI(CSRFExemptAPIView):
+    @staticmethod
+    def _fail_count(key):
+        try:
+            return int(cache.get(key) or 0)
+        except Exception:
+            return 0
+
+    @staticmethod
+    def _record_fail(*keys):
+        for key in keys:
+            try:
+                if cache.get(key) is None:
+                    cache.set(key, 1, timeout=LOGIN_FAIL_TTL)
+                else:
+                    cache.incr(key)
+            except Exception:
+                pass
+
     @validate_serializer(UserLoginSerializer)
     def post(self, request):
         """
         User login api
         """
         data = request.data
-        user = auth.authenticate(username=data["username"], password=data["password"])
+        username = data["username"].strip()
+        ip = getattr(request, "ip", "") or request.META.get("REMOTE_ADDR", "")
+        user_key = "login_fail:user:%s" % username.lower()
+        ip_key = "login_fail:ip:%s" % ip
+        if (self._fail_count(user_key) >= LOGIN_FAIL_USER_LIMIT or
+                self._fail_count(ip_key) >= LOGIN_FAIL_IP_LIMIT):
+            return self.error("登录失败次数过多，请 15 分钟后再试")
+        user = auth.authenticate(username=username, password=data["password"])
         # None is returned if username or password is wrong
         if user:
             if user.is_disabled:
                 return self.error("Your account has been disabled")
             if not user.two_factor_auth:
                 auth.login(request, user)
+                try:
+                    cache.delete(user_key)
+                except Exception:
+                    pass
                 return self.success("Succeeded")
 
             # `tfa_code` not in post data
@@ -181,10 +217,16 @@ class UserLoginAPI(CSRFExemptAPIView):
 
             if OtpAuth(user.tfa_token).valid_totp(data["tfa_code"]):
                 auth.login(request, user)
+                try:
+                    cache.delete(user_key)
+                except Exception:
+                    pass
                 return self.success("Succeeded")
             else:
+                self._record_fail(user_key, ip_key)
                 return self.error("Invalid two factor verification code")
         else:
+            self._record_fail(user_key, ip_key)
             return self.error("Invalid username or password")
 
 
@@ -200,6 +242,12 @@ class UsernameOrEmailCheck(APIView):
         """
         check username or email is duplicate
         """
+        ip = getattr(request, "ip", "") or request.META.get("REMOTE_ADDR", "")
+        bucket = TokenBucket(key="username_check:ip:%s" % ip, redis_conn=cache,
+                             capacity=10, fill_rate=0.05, default_capacity=10)
+        can_consume, wait = bucket.consume()
+        if not can_consume:
+            return self.error("请求太频繁，请稍后再试")
         data = request.data
         # True means already exist.
         result = {

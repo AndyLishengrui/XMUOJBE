@@ -4,7 +4,7 @@ from django.db.models import F, Q
 from utils.api import APIView
 from account.decorators import check_contest_permission, check_contest_password
 from ..models import Problem, ProblemRuleType
-from ..serializers import ProblemSerializer, TagSerializer, ProblemSafeSerializer
+from ..serializers import ProblemSerializer, TagSerializer, ProblemSafeSerializer, ProblemListSafeSerializer
 from ..links import LinksPolicy
 from ..tag import get_problem_tag_queryset, normalize_tag_name
 from contest.models import ContestRuleType, ContestStatus, ContestType
@@ -20,7 +20,9 @@ from django.conf import settings
 from utils.shortcuts import rand_str, natural_sort_key
 from django.http import StreamingHttpResponse, FileResponse
 from utils.api import APIError
+from utils.cache import cache
 from utils.constants import CONTEST_PASSWORD_SESSION_KEY
+from utils.throttling import TokenBucket
 
 from ..utils import is_problem_public_test_case_download_enabled
 
@@ -59,10 +61,31 @@ class ProblemAPI(APIView):
                 else:
                     problem["my_status"] = oi_problems_status.get(str(problem["id"]), {}).get("status")
 
+    @staticmethod
+    def _check_read_throttle(request):
+        if request.user.is_authenticated:
+            key = "problem_read:user:%s" % request.user.id
+            capacity, fill_rate, default_capacity = 60, 0.5, 60
+        else:
+            ip = getattr(request, "ip", "") or request.META.get("REMOTE_ADDR", "")
+            key = "problem_read:ip:%s" % ip
+            capacity, fill_rate, default_capacity = 20, 0.1, 20
+        bucket = TokenBucket(key=key, redis_conn=cache, capacity=capacity,
+                             fill_rate=fill_rate, default_capacity=default_capacity)
+        can_consume, wait = bucket.consume()
+        if not can_consume:
+            return "请求太频繁，请等待 %d 秒" % (int(wait) + 1)
+        return None
+
     def get(self, request):
+        err = self._check_read_throttle(request)
+        if err:
+            return self.error(err)
         # 问题详情页
         problem_id = request.GET.get("problem_id")
         if problem_id:
+            if not request.user.is_authenticated:
+                return self.error("Please login first")
             try:
                 problem = Problem.objects.select_related("created_by") \
                     .get(_id=problem_id, contest_id__isnull=True, visible=True)
@@ -97,9 +120,12 @@ class ProblemAPI(APIView):
         difficulty = request.GET.get("difficulty")
         if difficulty:
             problems = problems.filter(difficulty=difficulty)
-        # 根据profile 为做过的题目添加标记
-        data = self.paginate_data(
-            request, problems, ProblemSerializer, links_policy=LinksPolicy.for_user(request.user))
+        # 根据profile 为做过的题目添加标记（匿名只返回列表元数据，不含题面）
+        if request.user.is_authenticated:
+            data = self.paginate_data(
+                request, problems, ProblemSerializer, links_policy=LinksPolicy.for_user(request.user))
+        else:
+            data = self.paginate_data(request, problems, ProblemListSafeSerializer)
         self._add_problem_status(request, data)
         return self.success(data)
 
@@ -283,6 +309,8 @@ class DLTestCaseAPI(APIView, DLTestCaseZipProcessor):
     request_parsers = ()
 
     def _can_access_problem(self, request, problem):
+        if not request.user.is_authenticated:
+            return False, "Please login first."
         if not problem.visible:
             return False, "Problem does not exists"
         if not problem.contest:
@@ -290,8 +318,6 @@ class DLTestCaseAPI(APIView, DLTestCaseZipProcessor):
 
         contest = problem.contest
         user = request.user
-        if not user.is_authenticated:
-            return False, "Please login first."
         if user.is_contest_admin(contest):
             return True, None
         if contest.contest_type == ContestType.PASSWORD_PROTECTED_CONTEST:
@@ -303,6 +329,13 @@ class DLTestCaseAPI(APIView, DLTestCaseZipProcessor):
         return True, None
 
     def get(self, request):
+        if not request.user.is_authenticated:
+            return self.error("Please login first.")
+        bucket = TokenBucket(key="dl_test_case:user:%s" % request.user.id, redis_conn=cache,
+                             capacity=10, fill_rate=0.05, default_capacity=10)
+        can_consume, wait = bucket.consume()
+        if not can_consume:
+            return self.error("请求太频繁，请等待 %d 秒" % (int(wait) + 1))
         problem_id = request.GET.get("problem_id")
         if not problem_id:
             return self.error("Parameter error, problem_id is required")
