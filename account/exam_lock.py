@@ -136,6 +136,27 @@ def exam_user_allowed(contest, user):
     return bool(tokens) and (user.username in tokens or str(user.id) in tokens)
 
 
+def contest_exam_eligible(contest, user):
+    """比赛列表「考试特化展示」（置顶 + 醒目徽标）是否命中当前用户（2026-12-16）。
+
+    - 非考试场：False；
+    - 未登录：False；
+    - 管理员（Admin / Super Admin）：True（不看名单）；
+    - 全站锁定（exam_global）：True（所有已登录用户）；
+    - 名单模式：username 或 str(uid) 在 exam_users 里才 True。
+    """
+    if not getattr(contest, "is_exam", False):
+        return False
+    if not (user and getattr(user, "is_authenticated", False)):
+        return False
+    if is_exam_admin(user):
+        return True
+    if getattr(contest, "exam_global", False):
+        return True
+    tokens = {str(n).strip() for n in (contest.exam_users or []) if str(n).strip()}
+    return bool(tokens) and (user.username in tokens or str(user.id) in tokens)
+
+
 def get_exam_for_user(user):
     """当前用户应进入的考试；不在名单内返回 None（其他课程学生不受影响）。"""
     if not getattr(user, "is_authenticated", False) or is_exam_admin(user):

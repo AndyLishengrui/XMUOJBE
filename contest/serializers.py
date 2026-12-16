@@ -54,6 +54,13 @@ class ContestAdminSerializer(serializers.ModelSerializer):
 
 
 class ContestSerializer(ContestAdminSerializer):
+    # 2026-12-16：列表页考试特化展示（置顶 + 醒目徽标）标记。
+    # 由 ContestListAPI 在序列化前动态挂到对象上；不下发 exam_users。
+    exam_for_me = serializers.SerializerMethodField()
+
+    def get_exam_for_me(self, obj):
+        return bool(getattr(obj, "exam_for_me", False))
+
     class Meta:
         model = Contest
         exclude = ("password", "visible", "allowed_ip_ranges", "show_problem_links",

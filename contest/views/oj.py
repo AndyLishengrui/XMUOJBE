@@ -15,7 +15,7 @@ from utils.shortcuts import datetime2str, check_is_id
 from account.models import AdminType, User, UserProfile
 from account.models import AdminType
 from account.decorators import login_required, check_contest_permission, check_contest_password
-from account.exam_lock import exam_user_allowed
+from account.exam_lock import exam_user_allowed, contest_exam_eligible
 
 from utils.constants import ContestRuleType, ContestStatus, ContestType
 from ..models import (ContestAnnouncement, Contest, OIContestRank, ACMContestRank,
@@ -89,6 +89,37 @@ class ContestListAPI(APIView):
         status = request.GET.get("status")
         owner = request.GET.get("owner")
         category = request.GET.get("category")
+
+        # 2026-12-16 考试特化展示（置顶 + 醒目徽标）：只对「名单内学生 + 所有管理员」生效。
+        # - 名单外/匿名：is_exam 比赛从实验列表隐藏（不泄露）；
+        # - 命中用户：未结束（未开始/进行中）的考试固定第一行，不受 my/owner/keyword/
+        #   status/rule 过滤影响；已结束的考试取消置顶/徽标，回到普通行按原规则过滤。
+        is_experiment_view = category != "question_bank"
+        pinned_exams, pinned_ids, ineligible_exam_ids = [], set(), set()
+        if is_experiment_view:
+            cur = now()
+            exam_candidates = list(
+                Contest.objects.select_related("created_by", "created_by__userprofile")
+                .filter(visible=True, is_exam=True, is_question_bank=False)
+            )
+            for exam in exam_candidates:
+                if not contest_exam_eligible(exam, request.user):
+                    ineligible_exam_ids.add(exam.id)
+                    continue
+                if exam.end_time >= cur:
+                    pinned_exams.append(exam)
+            # 置顶顺序：进行中优先，其次未开始；组内按结束/开始时间升序
+            pinned_exams.sort(key=lambda c: (
+                0 if c.start_time <= cur <= c.end_time else 1,
+                c.end_time if c.start_time <= cur <= c.end_time else c.start_time,
+                c.id,
+            ))
+            pinned_ids = {c.id for c in pinned_exams}
+            if ineligible_exam_ids:
+                contests = contests.exclude(id__in=ineligible_exam_ids)
+            if pinned_ids:
+                contests = contests.exclude(id__in=pinned_ids)
+
         if keyword:
             # 关键词除了标题，也匹配「创建者（任课老师）」的用户名/姓名，
             # 这样学生可以直接在比赛列表的搜索框里输入老师名字筛出自己班的实验，
@@ -139,7 +170,28 @@ class ContestListAPI(APIView):
             if field:
                 # 末尾补 id：时间相同的行之间顺序确定，翻页不会重复/漏行
                 contests = contests.order_by(("-" if ordering.startswith("-") else "") + field, "id")
-        return self.success(self.paginate_data(request, contests, ContestSerializer))
+        # 先 eval 成列表再拼置顶 + 手动分页（paginate_data 不支持前缀；比赛数量很小）
+        rows = list(contests)
+        for c in rows:
+            c.exam_for_me = False
+        for c in pinned_exams:
+            c.exam_for_me = True
+        if pinned_ids:
+            rows = pinned_exams + rows
+        try:
+            limit = int(request.GET.get("limit", "10"))
+        except (TypeError, ValueError):
+            limit = 10
+        if limit < 0 or limit > 250:
+            limit = 10
+        try:
+            offset = int(request.GET.get("offset", "0"))
+        except (TypeError, ValueError):
+            offset = 0
+        if offset < 0:
+            offset = 0
+        data = ContestSerializer(rows[offset:offset + limit], many=True).data
+        return self.success({"results": data, "total": len(rows)})
 
 
 class ContestTeacherListAPI(APIView):
