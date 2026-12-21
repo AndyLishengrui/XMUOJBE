@@ -30,7 +30,7 @@ from ..serializers import (CreateContestProblemSerializer, CompileSPJSerializer,
                FPSProblemSerializer, ProblemTagAdminSerializer, UpsertProblemTagSerializer,
                MergeProblemTagSerializer, BatchUpdateContestProblemLanguagesSerializer,
                BatchUpdateProblemTagsSerializer, BatchUpdateProblemSourceSerializer)
-from ..tag import (assign_problem_tags, clean_tag_aliases, clean_tag_name,
+from ..tag import (assign_problem_tags, clean_tag_aliases, clean_tag_name, DEFAULT_PROBLEM_TAG,
            normalize_problem_tag_instance, serialize_problem_tag_audit, merge_problem_tags,
            delete_problem_tag)
 from ..utils import (TEMPLATE_BASE, build_problem_template,
@@ -337,7 +337,12 @@ class ProblemBase(APIView):
         data["languages"] = list(data["languages"])
 
     def sync_tags(self, problem, tags):
-        assign_problem_tags(problem, tags, allow_create=False)
+        cleaned_tags = [tag for tag in (tags or []) if clean_tag_name(tag)]
+        if not cleaned_tags:
+            # 未选择标签时回退到默认标签 toTag（与后台提示一致）
+            assign_problem_tags(problem, [DEFAULT_PROBLEM_TAG], allow_create=True)
+            return
+        assign_problem_tags(problem, cleaned_tags, allow_create=False)
 
     def ensure_independent_test_case(self, problem):
         shared = Problem.objects.filter(test_case_id=problem.test_case_id).exclude(id=problem.id).exists()
