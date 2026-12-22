@@ -1,7 +1,8 @@
+import copy
 import hashlib
 import json
 import os
-# import shutil
+import shutil
 import tempfile
 import zipfile
 from wsgiref.util import FileWrapper
@@ -32,11 +33,21 @@ from ..serializers import (CreateContestProblemSerializer, CompileSPJSerializer,
                BatchUpdateProblemTagsSerializer, BatchUpdateProblemSourceSerializer)
 from ..tag import (assign_problem_tags, clean_tag_aliases, clean_tag_name, DEFAULT_PROBLEM_TAG,
            normalize_problem_tag_instance, serialize_problem_tag_audit, merge_problem_tags,
-           delete_problem_tag)
+           delete_problem_tag, resolve_problem_tags)
 from ..utils import (TEMPLATE_BASE, build_problem_template,
                      clone_test_case,
                      is_problem_public_test_case_download_enabled,
                      set_public_test_case_download_flag)
+
+
+def cleanup_test_case_dirs(test_case_ids):
+    """删除导入失败时已经落盘的测试数据目录（DB 回滚不会清理文件系统）。"""
+    for test_case_id in test_case_ids:
+        if not test_case_id:
+            continue
+        test_case_dir = os.path.join(settings.TEST_CASE_DIR, test_case_id)
+        if os.path.isdir(test_case_dir):
+            shutil.rmtree(test_case_dir, ignore_errors=True)
 
 
 class TestCaseZipProcessor(object):
@@ -54,43 +65,46 @@ class TestCaseZipProcessor(object):
         test_case_dir = os.path.join(settings.TEST_CASE_DIR, test_case_id)
         os.mkdir(test_case_dir)
         os.chmod(test_case_dir, 0o710)
+        try:
+            size_cache = {}
+            md5_cache = {}
 
-        size_cache = {}
-        md5_cache = {}
+            for item in test_case_list:
+                with open(os.path.join(test_case_dir, item), "wb") as f:
+                    content = zip_file.read(f"{dir}{item}").replace(b"\r\n", b"\n")
+                    size_cache[item] = len(content)
+                    if item.endswith(".out"):
+                        md5_cache[item] = hashlib.md5(content.rstrip()).hexdigest()
+                    f.write(content)
+            test_case_info = {"spj": spj, "test_cases": {}, "allow_public_test_case_download": False}
 
-        for item in test_case_list:
-            with open(os.path.join(test_case_dir, item), "wb") as f:
-                content = zip_file.read(f"{dir}{item}").replace(b"\r\n", b"\n")
-                size_cache[item] = len(content)
-                if item.endswith(".out"):
-                    md5_cache[item] = hashlib.md5(content.rstrip()).hexdigest()
-                f.write(content)
-        test_case_info = {"spj": spj, "test_cases": {}, "allow_public_test_case_download": False}
+            info = []
 
-        info = []
+            if spj:
+                for index, item in enumerate(test_case_list):
+                    data = {"input_name": item, "input_size": size_cache[item]}
+                    info.append(data)
+                    test_case_info["test_cases"][str(index + 1)] = data
+            else:
+                # ["1.in", "1.out", "2.in", "2.out"] => [("1.in", "1.out"), ("2.in", "2.out")]
+                test_case_list = zip(*[test_case_list[i::2] for i in range(2)])
+                for index, item in enumerate(test_case_list):
+                    data = {"stripped_output_md5": md5_cache[item[1]],
+                            "input_size": size_cache[item[0]],
+                            "output_size": size_cache[item[1]],
+                            "input_name": item[0],
+                            "output_name": item[1]}
+                    info.append(data)
+                    test_case_info["test_cases"][str(index + 1)] = data
 
-        if spj:
-            for index, item in enumerate(test_case_list):
-                data = {"input_name": item, "input_size": size_cache[item]}
-                info.append(data)
-                test_case_info["test_cases"][str(index + 1)] = data
-        else:
-            # ["1.in", "1.out", "2.in", "2.out"] => [("1.in", "1.out"), ("2.in", "2.out")]
-            test_case_list = zip(*[test_case_list[i::2] for i in range(2)])
-            for index, item in enumerate(test_case_list):
-                data = {"stripped_output_md5": md5_cache[item[1]],
-                        "input_size": size_cache[item[0]],
-                        "output_size": size_cache[item[1]],
-                        "input_name": item[0],
-                        "output_name": item[1]}
-                info.append(data)
-                test_case_info["test_cases"][str(index + 1)] = data
+            with open(os.path.join(test_case_dir, "info"), "w", encoding="utf-8") as f:
+                f.write(json.dumps(test_case_info, indent=4))
 
-        with open(os.path.join(test_case_dir, "info"), "w", encoding="utf-8") as f:
-            f.write(json.dumps(test_case_info, indent=4))
-
-        for item in os.listdir(test_case_dir):
-            os.chmod(os.path.join(test_case_dir, item), 0o640)
+            for item in os.listdir(test_case_dir):
+                os.chmod(os.path.join(test_case_dir, item), 0o640)
+        except Exception:
+            shutil.rmtree(test_case_dir, ignore_errors=True)
+            raise
 
         return info, test_case_id
 
@@ -885,78 +899,133 @@ class ImportProblemAPI(CSRFExemptAPIView, TestCaseZipProcessor):
                     f.write(chunk)
         else:
             return self.error("Upload failed")
+        try:
+            return self._import_problems(tmp_file, request.user)
+        finally:
+            try:
+                os.remove(tmp_file)
+            except OSError:
+                pass
 
-        count = 0
-        with zipfile.ZipFile(tmp_file, "r") as zip_file:
-            name_list = zip_file.namelist()
-            for item in name_list:
-                if "/problem.json" in item:
-                    count += 1
-            with transaction.atomic():
+    def _import_problems(self, tmp_file, user):
+        """先全量预检（格式/语言/题号重复/tag），全部通过后再落库。"""
+        prepared = []
+        seen_display_ids = set()
+        try:
+            with zipfile.ZipFile(tmp_file, "r") as zip_file:
+                name_list = zip_file.namelist()
+                count = 0
+                for item in name_list:
+                    if "/problem.json" in item:
+                        count += 1
                 for i in range(1, count + 1):
                     with zip_file.open(f"{i}/problem.json") as f:
                         problem_info = json.load(f)
-                        serializer = ImportProblemSerializer(data=problem_info)
-                        if not serializer.is_valid():
-                            return self.error(f"Invalid problem format, error is {serializer.errors}")
-                        else:
-                            problem_info = serializer.data
-                            for item in problem_info["template"].keys():
-                                if item not in SysOptions.language_names:
-                                    return self.error(f"Unsupported language {item}")
+                    serializer = ImportProblemSerializer(data=problem_info)
+                    if not serializer.is_valid():
+                        return self.error(f"Invalid problem format, error is {serializer.errors}")
+                    problem_info = serializer.data
+                    for item in problem_info["template"].keys():
+                        if item not in SysOptions.language_names:
+                            return self.error(f"Unsupported language {item}")
 
-                        problem_info["display_id"] = problem_info["display_id"][:24]
-                        for k, v in problem_info["template"].items():
-                            problem_info["template"][k] = build_problem_template(v["prepend"], v["template"],
-                                                                                 v["append"])
+                    display_id = problem_info["display_id"][:24]
+                    problem_info["display_id"] = display_id
+                    if display_id in seen_display_ids:
+                        return self.error(f"Duplicate display id in import file: {display_id}",
+                                          "duplicate-display-id")
+                    seen_display_ids.add(display_id)
+                    for k, v in problem_info["template"].items():
+                        problem_info["template"][k] = build_problem_template(v["prepend"], v["template"],
+                                                                             v["append"])
 
-                        spj = problem_info["spj"] is not None
-                        rule_type = problem_info["rule_type"]
-                        test_case_score = problem_info["test_case_score"]
+                    if not self.filter_name_list(name_list, spj=problem_info["spj"] is not None,
+                                                 dir=f"{i}/testcase/"):
+                        return self.error(f"Problem {display_id}: Empty test case", "invalid-test-case")
+                    resolved_tags, invalid_tags, _ = resolve_problem_tags(
+                        problem_info["tags"], allow_create=False)
+                    if invalid_tags:
+                        return self.error(
+                            f"Problem {display_id}: Unknown tags: {', '.join(invalid_tags)}", "invalid-tags")
+                    if not resolved_tags:
+                        return self.error(
+                            f"Problem {display_id}: At least one valid tag is required", "invalid-tags")
 
-                        # process test case
-                        _, test_case_id = self.process_zip(tmp_file, spj=spj, dir=f"{i}/testcase/")
+                    prepared.append({
+                        "index": i,
+                        "problem_info": problem_info,
+                        "spj": problem_info["spj"] is not None,
+                        "rule_type": problem_info["rule_type"],
+                        "test_case_score": problem_info["test_case_score"],
+                        "resolved_tags": resolved_tags,
+                    })
+        except (zipfile.BadZipFile, KeyError, ValueError, TypeError) as error:
+            return self.error(f"Parse import file error: {error}")
 
-                        problem_obj = Problem.objects.create(_id=problem_info["display_id"],
-                                                             title=problem_info["title"],
-                                                             description=problem_info["description"]["value"],
-                                                             input_description=problem_info["input_description"][
-                                                                 "value"],
-                                                             output_description=problem_info["output_description"][
-                                                                 "value"],
-                                                             hint=problem_info["hint"]["value"],
-                                                             test_case_score=test_case_score if test_case_score else [],
-                                                             time_limit=problem_info["time_limit"],
-                                                             memory_limit=problem_info["memory_limit"],
-                                                             samples=problem_info["samples"],
-                                                             template=problem_info["template"],
-                                                             rule_type=problem_info["rule_type"],
-                                                             source=problem_info["source"],
-                                                             spj=spj,
-                                                             spj_code=problem_info["spj"]["code"] if spj else None,
-                                                             spj_language=problem_info["spj"][
-                                                                 "language"] if spj else None,
-                                                             spj_version=rand_str(8) if spj else "",
-                                                             languages=SysOptions.language_names,
-                                                             created_by=request.user,
-                                                             visible=False,
-                                                             difficulty=Difficulty.MID,
-                                                             total_score=sum(item["score"] for item in test_case_score)
-                                                             if rule_type == ProblemRuleType.OI else 0,
-                                                             test_case_id=test_case_id
-                                                             )
-                        try:
-                            assign_problem_tags(problem_obj, problem_info["tags"], allow_create=False)
-                        except APIError as error:
-                            return self.error(error.msg, error.err)
-                        try:
-                            set_public_test_case_download_flag(
-                                problem_obj.test_case_id,
-                                problem_info.get("allow_public_test_case_download", False)
-                            )
-                        except FileNotFoundError:
-                            return self.error("Test case does not exists")
-        return self.success({"import_count": count})
+        if prepared:
+            existing = sorted(Problem.objects.filter(
+                contest_id__isnull=True, _id__in=seen_display_ids
+            ).values_list("_id", flat=True))
+            if existing:
+                return self.error(f"Problem display id already exists: {', '.join(existing)}",
+                                  "duplicate-display-id")
+
+        created_test_case_ids = []
+        try:
+            with transaction.atomic():
+                for item in prepared:
+                    i = item["index"]
+                    problem_info = item["problem_info"]
+                    spj = item["spj"]
+                    rule_type = item["rule_type"]
+                    test_case_score = item["test_case_score"]
+                    # process test case
+                    _, test_case_id = self.process_zip(tmp_file, spj=spj, dir=f"{i}/testcase/")
+                    created_test_case_ids.append(test_case_id)
+
+                    problem_obj = Problem.objects.create(_id=problem_info["display_id"],
+                                                         title=problem_info["title"],
+                                                         description=problem_info["description"]["value"],
+                                                         input_description=problem_info["input_description"][
+                                                             "value"],
+                                                         output_description=problem_info["output_description"][
+                                                             "value"],
+                                                         hint=problem_info["hint"]["value"],
+                                                         test_case_score=test_case_score if test_case_score else [],
+                                                         time_limit=problem_info["time_limit"],
+                                                         memory_limit=problem_info["memory_limit"],
+                                                         samples=problem_info["samples"],
+                                                         template=problem_info["template"],
+                                                         rule_type=rule_type,
+                                                         source=problem_info["source"],
+                                                         spj=spj,
+                                                         spj_code=problem_info["spj"]["code"] if spj else None,
+                                                         spj_language=problem_info["spj"][
+                                                             "language"] if spj else None,
+                                                         spj_version=rand_str(8) if spj else "",
+                                                         languages=SysOptions.language_names,
+                                                         created_by=user,
+                                                         visible=False,
+                                                         difficulty=Difficulty.MID,
+                                                         total_score=sum(item["score"] for item in test_case_score)
+                                                         if rule_type == ProblemRuleType.OI else 0,
+                                                         test_case_id=test_case_id
+                                                         )
+                    problem_obj.tags.set(item["resolved_tags"])
+                    try:
+                        set_public_test_case_download_flag(
+                            problem_obj.test_case_id,
+                            problem_info.get("allow_public_test_case_download", False)
+                        )
+                    except FileNotFoundError:
+                        raise APIError("Test case does not exists")
+        except APIError as error:
+            cleanup_test_case_dirs(created_test_case_ids)
+            return self.error(error.msg, error.err or "error")
+        except Exception:
+            cleanup_test_case_dirs(created_test_case_ids)
+            raise
+        return self.success({"import_count": len(prepared)})
 
 
 class FPSProblemImport(CSRFExemptAPIView):
@@ -980,7 +1049,10 @@ class FPSProblemImport(CSRFExemptAPIView):
                 our_lang = "Python3"
             template[our_lang] = TEMPLATE_BASE.format(prepend.get(lang, ""), t["code"], append.get(lang, ""))
         spj = problem_data["spj"] is not None
-        problem = Problem.objects.create(_id=f"fps-{rand_str(4)}",
+        _id = f"fps-{rand_str(4)}"
+        while Problem.objects.filter(contest_id__isnull=True, _id=_id).exists():
+            _id = f"fps-{rand_str(4)}"
+        problem = Problem.objects.create(_id=_id,
                          title=problem_data["title"],
                          description=problem_data["description"],
                          input_description=problem_data["input"],
@@ -997,46 +1069,109 @@ class FPSProblemImport(CSRFExemptAPIView):
                          spj_code=problem_data["spj"]["code"] if spj else None,
                          spj_language=problem_data["spj"]["language"] if spj else None,
                          spj_version=rand_str(8) if spj else "",
-                         visible=False,
+                         visible=True,
                          languages=SysOptions.language_names,
                          created_by=creator,
                          difficulty=Difficulty.MID,
                          test_case_id=problem_data["test_case_id"])
         set_public_test_case_download_flag(problem.test_case_id, False)
 
+    def _preflight_problems(self, problems):
+        for index, problem in enumerate(problems, 1):
+            spj = problem.get("spj") is not None
+            test_cases = problem.get("test_cases") or []
+            for ci, item in enumerate(test_cases, 1):
+                input_content = item.get("input")
+                output_content = item.get("output")
+                if not isinstance(input_content, str):
+                    return f"Parse FPS file error: problem {index} test case {ci} is missing input"
+                if not spj and not isinstance(output_content, str):
+                    return f"Parse FPS file error: problem {index} test case {ci} is missing output"
+            for img in problem.get("images") or []:
+                if not isinstance(img.get("src"), str) or not img.get("src") or img.get("blob") is None:
+                    return f"Parse FPS file error: problem {index} has invalid image"
+            for field in ("template", "append", "prepend"):
+                for t in problem.get(field) or []:
+                    if not isinstance(t, dict) or "language" not in t or "code" not in t:
+                        return f"Parse FPS file error: problem {index} has invalid {field}"
+            predicted = copy.deepcopy(problem)
+            predicted["test_case_score"] = [
+                {"score": 0, "input_name": f"{ci}.in",
+                 "output_name": "" if spj else f"{ci}.out"}
+                for ci in range(1, len(test_cases) + 1)
+            ]
+            s = FPSProblemSerializer(data=predicted)
+            if not s.is_valid():
+                return f"Parse FPS file error: {s.errors}"
+        return None
+
     def post(self, request):
         form = UploadProblemForm(request.POST, request.FILES)
         if form.is_valid():
             file = form.cleaned_data["file"]
-            with tempfile.NamedTemporaryFile("wb") as tf:
-                for chunk in file.chunks(4096):
-                    tf.file.write(chunk)
+            try:
+                with tempfile.NamedTemporaryFile("wb") as tf:
+                    for chunk in file.chunks(4096):
+                        tf.file.write(chunk)
 
-                tf.file.flush()
-                os.fsync(tf.file)
+                    tf.file.flush()
+                    os.fsync(tf.file)
 
-                problems = FPSParser(tf.name).parse()
+                    problems = FPSParser(tf.name).parse()
+            except Exception as error:
+                return self.error(f"Parse upload file error: {error}")
         else:
             return self.error("Parse upload file error")
 
+        preflight_error = self._preflight_problems(problems)
+        if preflight_error:
+            return self.error(preflight_error)
+
         helper = FPSHelper()
-        with transaction.atomic():
-            for _problem in problems:
-                test_case_id = rand_str()
-                test_case_dir = os.path.join(settings.TEST_CASE_DIR, test_case_id)
-                os.mkdir(test_case_dir)
-                score = []
-                for item in helper.save_test_case(_problem, test_case_dir)["test_cases"].values():
-                    score.append({"score": 0, "input_name": item["input_name"],
-                                  "output_name": item.get("output_name")})
-                problem_data = helper.save_image(_problem, settings.UPLOAD_DIR, settings.UPLOAD_PREFIX)
-                s = FPSProblemSerializer(data=problem_data)
-                if not s.is_valid():
-                    return self.error(f"Parse FPS file error: {s.errors}")
-                problem_data = s.data
-                problem_data["test_case_id"] = test_case_id
-                problem_data["test_case_score"] = score
-                self._create_problem(problem_data, request.user)
+        created_test_case_ids = []
+        created_upload_files = []
+        try:
+            with transaction.atomic():
+                for _problem in problems:
+                    test_case_id = rand_str()
+                    test_case_dir = os.path.join(settings.TEST_CASE_DIR, test_case_id)
+                    os.mkdir(test_case_dir)
+                    created_test_case_ids.append(test_case_id)
+                    score = []
+                    for item in helper.save_test_case(_problem, test_case_dir)["test_cases"].values():
+                        score.append({"score": 0, "input_name": item["input_name"],
+                                      "output_name": item.get("output_name") or ""})
+                    before_upload_files = set(os.listdir(settings.UPLOAD_DIR)) if _problem.get("images") else set()
+                    try:
+                        problem_data = helper.save_image(_problem, settings.UPLOAD_DIR,
+                                                         settings.UPLOAD_PREFIX)
+                    finally:
+                        if _problem.get("images"):
+                            for name in set(os.listdir(settings.UPLOAD_DIR)) - before_upload_files:
+                                created_upload_files.append(os.path.join(settings.UPLOAD_DIR, name))
+                    s = FPSProblemSerializer(data=problem_data)
+                    if not s.is_valid():
+                        raise APIError(f"Parse FPS file error: {s.errors}")
+                    problem_data = s.data
+                    problem_data["test_case_id"] = test_case_id
+                    problem_data["test_case_score"] = score
+                    self._create_problem(problem_data, request.user)
+        except APIError as error:
+            cleanup_test_case_dirs(created_test_case_ids)
+            for path in created_upload_files:
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+            return self.error(error.msg, error.err or "error")
+        except Exception:
+            cleanup_test_case_dirs(created_test_case_ids)
+            for path in created_upload_files:
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+            raise
         return self.success({"import_count": len(problems)})
 
 
