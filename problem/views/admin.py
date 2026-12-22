@@ -239,6 +239,7 @@ class ProblemTagAdminAPI(APIView):
             matched_tag.is_active = data.get("is_active", True)
             matched_tag.rank = data.get("rank", matched_tag.rank or 0)
             matched_tag.description = data.get("description")
+            matched_tag.category = data.get("category", "topic")
             normalize_problem_tag_instance(matched_tag)
             matched_tag.save()
         else:
@@ -251,6 +252,8 @@ class ProblemTagAdminAPI(APIView):
             matched_tag.rank = data.get("rank", matched_tag.rank)
             if "description" in data:
                 matched_tag.description = data.get("description")
+            if "category" in data:
+                matched_tag.category = data["category"]
             normalize_problem_tag_instance(matched_tag)
             matched_tag.save()
         matched_tag = ProblemTag.objects.annotate(problem_count=Count("problem", distinct=True)).get(id=matched_tag.id)
@@ -277,6 +280,8 @@ class ProblemTagAdminAPI(APIView):
         tag.is_active = request.data.get("is_active", tag.is_active)
         tag.rank = request.data.get("rank", tag.rank)
         tag.description = request.data.get("description")
+        if "category" in request.data:
+            tag.category = request.data["category"]
         normalize_problem_tag_instance(tag)
         tag.save()
         tag = ProblemTag.objects.annotate(problem_count=Count("problem", distinct=True)).get(id=tag.id)

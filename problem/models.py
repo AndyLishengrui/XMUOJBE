@@ -8,12 +8,20 @@ from utils.constants import Choices
 
 
 class ProblemTag(models.Model):
+    CATEGORY_CHOICES = (
+        ("topic", "知识点"),
+        ("source", "来源/题库"),
+        ("exam", "赛事/试卷"),
+        ("series", "课程/系列"),
+        ("other", "其他"),
+    )
     name = models.TextField()
     normalized_name = models.TextField(default="", db_index=True)
     aliases = JSONField(default=list)
     is_active = models.BooleanField(default=True)
     rank = models.IntegerField(default=0)
     description = models.TextField(null=True, blank=True)
+    category = models.CharField(max_length=16, choices=CATEGORY_CHOICES, default="topic", db_index=True)
 
     class Meta:
         db_table = "problem_tag"

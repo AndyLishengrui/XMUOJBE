@@ -114,7 +114,7 @@ class TagSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = ProblemTag
-        fields = ("id", "name", "normalized_name", "problem_count", "rank")
+        fields = ("id", "name", "normalized_name", "problem_count", "rank", "category")
 
 
 class ProblemTagAdminSerializer(serializers.ModelSerializer):
@@ -122,7 +122,7 @@ class ProblemTagAdminSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = ProblemTag
-        fields = ("id", "name", "normalized_name", "aliases", "is_active", "rank", "description", "problem_count")
+        fields = ("id", "name", "normalized_name", "aliases", "is_active", "rank", "description", "problem_count", "category")
 
 
 class UpsertProblemTagSerializer(serializers.Serializer):
@@ -132,6 +132,7 @@ class UpsertProblemTagSerializer(serializers.Serializer):
     is_active = serializers.BooleanField(required=False)
     rank = serializers.IntegerField(required=False)
     description = serializers.CharField(allow_blank=True, allow_null=True, required=False)
+    category = serializers.ChoiceField(choices=ProblemTag.CATEGORY_CHOICES, required=False)
 
     def validate_name(self, value):
         value = clean_tag_name(value)

@@ -31,7 +31,7 @@ class ProblemTagAPI(APIView):
         keyword = request.GET.get("keyword")
         tags = get_problem_tag_queryset(
             keyword=keyword, only_used=True, public_visible_only=True
-        ).order_by("-problem_count", "rank", "name", "id")
+        ).exclude(category="other").order_by("-problem_count", "rank", "name", "id")
         return self.success(TagSerializer(tags, many=True).data)
 
 
@@ -107,11 +107,29 @@ class ProblemAPI(APIView):
             .filter(contest_id__isnull=True, visible=True) \
             .order_by(F("sort_order").asc(nulls_last=True), "create_time", "id")
         # 按照标签筛选
-        tag_text = request.GET.get("tag")
-        if tag_text:
-            resolved_tags, _, _ = resolve_problem_tags([tag_text], allow_create=False)
-            if resolved_tags:
-                problems = problems.filter(tags__id__in=[tag.id for tag in resolved_tags]).distinct()
+        tag_texts = []
+        for value in request.GET.getlist("tags"):
+            tag_texts.extend([item.strip() for item in value.split(",") if item.strip()])
+        legacy_tag = request.GET.get("tag")
+        if legacy_tag:
+            tag_texts.append(legacy_tag)
+        if tag_texts:
+            resolved_tags = []
+            has_invalid = False
+            for text in tag_texts:
+                matched_tags, invalid_tags, _ = resolve_problem_tags([text], allow_create=False)
+                if invalid_tags or not matched_tags:
+                    has_invalid = True
+                    break
+                resolved_tags.extend(matched_tags)
+            if has_invalid:
+                problems = problems.none()
+            elif resolved_tags:
+                grouped_tag_ids = defaultdict(set)
+                for tag in resolved_tags:
+                    grouped_tag_ids[tag.category].add(tag.id)
+                for tag_ids in grouped_tag_ids.values():
+                    problems = problems.filter(tags__id__in=tag_ids).distinct()
             else:
                 problems = problems.none()
 
