@@ -6,7 +6,7 @@ from account.decorators import check_contest_permission, check_contest_password
 from ..models import Problem, ProblemRuleType
 from ..serializers import ProblemSerializer, TagSerializer, ProblemSafeSerializer, ProblemListSafeSerializer
 from ..links import LinksPolicy
-from ..tag import get_problem_tag_queryset, normalize_tag_name
+from ..tag import get_problem_tag_queryset, resolve_problem_tags
 from contest.models import ContestRuleType, ContestStatus, ContestType
 
 import hashlib
@@ -29,7 +29,9 @@ from ..utils import is_problem_public_test_case_download_enabled
 class ProblemTagAPI(APIView):
     def get(self, request):
         keyword = request.GET.get("keyword")
-        tags = get_problem_tag_queryset(keyword=keyword, only_used=True).order_by("-problem_count", "rank", "name", "id")
+        tags = get_problem_tag_queryset(
+            keyword=keyword, only_used=True, public_visible_only=True
+        ).order_by("-problem_count", "rank", "name", "id")
         return self.success(TagSerializer(tags, many=True).data)
 
 
@@ -107,9 +109,11 @@ class ProblemAPI(APIView):
         # 按照标签筛选
         tag_text = request.GET.get("tag")
         if tag_text:
-            normalized_tag = normalize_tag_name(tag_text)
-            problems = problems.filter(Q(tags__normalized_name=normalized_tag) |
-                                       Q(tags__name=tag_text)).distinct()
+            resolved_tags, _, _ = resolve_problem_tags([tag_text], allow_create=False)
+            if resolved_tags:
+                problems = problems.filter(tags__id__in=[tag.id for tag in resolved_tags]).distinct()
+            else:
+                problems = problems.none()
 
         # 搜索的情况
         keyword = request.GET.get("keyword", "").strip()

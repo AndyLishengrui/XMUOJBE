@@ -64,7 +64,7 @@ def build_problem_tag_lookup(tags):
     return lookup, collisions
 
 
-def get_problem_tag_queryset(keyword=None, include_inactive=False, only_used=False):
+def get_problem_tag_queryset(keyword=None, include_inactive=False, only_used=False, public_visible_only=False):
     queryset = ProblemTag.objects.all()
     if not include_inactive:
         queryset = queryset.filter(is_active=True)
@@ -75,7 +75,14 @@ def get_problem_tag_queryset(keyword=None, include_inactive=False, only_used=Fal
         if normalized_keyword:
             keyword_query |= Q(normalized_name__icontains=normalized_keyword)
         queryset = queryset.filter(keyword_query)
-    queryset = queryset.annotate(problem_count=Count("problem", distinct=True))
+    if public_visible_only:
+        queryset = queryset.annotate(problem_count=Count(
+            "problem",
+            filter=Q(problem__contest_id__isnull=True, problem__visible=True),
+            distinct=True
+        ))
+    else:
+        queryset = queryset.annotate(problem_count=Count("problem", distinct=True))
     if only_used:
         queryset = queryset.filter(problem_count__gt=0)
     return queryset.order_by("rank", "name", "id")
