@@ -334,3 +334,83 @@ class TeachingClass(models.Model):
     class Meta:
         db_table = "contest_teaching_class"
         ordering = ("teacher_id", "name")
+
+
+class ContestExamPasswordPolicy(models.Model):
+    """考试密码自动重置策略（2026-12-23）。
+
+    考试开始 delay_minutes 分钟后，把名单内学生密码重置为
+    「学号取位 / 自定义模板 + suffix」；考试窗口结束后自动还原原密码哈希。
+    配置由任课老师 / 超管在考试看板 (/admin/contest/<id>/dashboard) 维护。
+    """
+
+    RULE_SID4 = "sid4"
+    RULE_SID6 = "sid6"
+    RULE_SID = "sid"
+    RULE_CUSTOM = "custom"
+    RULES = (RULE_SID4, RULE_SID6, RULE_SID, RULE_CUSTOM)
+
+    contest = models.OneToOneField(Contest, on_delete=models.CASCADE,
+                                   related_name="exam_password_policy")
+    enabled = models.BooleanField(default=False)
+    delay_minutes = models.PositiveIntegerField(default=30)
+    # sid4 / sid6 / sid / custom（custom 时使用 template 中的 {sid}/{sid4}/{sid6}）
+    rule = models.CharField(max_length=16, default=RULE_SID4)
+    template = models.CharField(max_length=64, blank=True, default="")
+    suffix = models.CharField(max_length=32, default="xmuExam")
+    updated_at = models.DateTimeField(auto_now=True)
+    updated_by = models.ForeignKey(User, null=True, blank=True, on_delete=models.SET_NULL,
+                                   related_name="+")
+
+    class Meta:
+        db_table = "contest_exam_password_policy"
+
+
+class ExamPasswordBatch(models.Model):
+    """一次「重置→还原」批次（策略规则在创建时快照，过程中改动不影响本批）。
+
+    restored_at 为空 = 当前生效中（同一场考试同时最多一个生效批次）。
+    """
+
+    TRIGGER_AUTO = "auto"
+    TRIGGER_MANUAL = "manual"
+
+    contest = models.ForeignKey(Contest, on_delete=models.CASCADE,
+                                related_name="exam_password_batches")
+    rule = models.CharField(max_length=16)
+    template = models.CharField(max_length=64, blank=True, default="")
+    suffix = models.CharField(max_length=32)
+    trigger = models.CharField(max_length=16, default=TRIGGER_AUTO)
+    created_by = models.ForeignKey(User, null=True, blank=True, on_delete=models.SET_NULL,
+                                   related_name="+")
+    created_at = models.DateTimeField(default=now)
+    restored_at = models.DateTimeField(null=True, blank=True)
+    restored_by = models.ForeignKey(User, null=True, blank=True, on_delete=models.SET_NULL,
+                                    related_name="+")
+    restore_reason = models.CharField(max_length=32, blank=True, default="")
+    # 未重置的原因：[{username, reason}]，reason ∈ not_found/admin/disabled/other_exam/empty_roster
+    skipped_users = JSONField(default=list, blank=True)
+    # 还原时因「密码已被改动」而跳过、未覆盖的学号
+    restore_skipped_users = JSONField(default=list, blank=True)
+
+    class Meta:
+        db_table = "contest_exam_password_batch"
+        ordering = ("-id",)
+
+
+class ExamPasswordBackup(models.Model):
+    """单个学生的原密码哈希备份 + 考试密码哈希（均为 Django 哈希，绝不存明文）。"""
+
+    batch = models.ForeignKey(ExamPasswordBatch, on_delete=models.CASCADE, related_name="items")
+    user = models.ForeignKey(User, on_delete=models.CASCADE, related_name="+")
+    username = models.TextField()
+    original_hash = models.TextField()
+    exam_hash = models.TextField()
+    reset_at = models.DateTimeField(default=now)
+    restored_at = models.DateTimeField(null=True, blank=True)
+    # 还原时发现当前密码不是考试密码（学生已自行改密）→ 不覆盖，置 True
+    restore_skipped = models.BooleanField(default=False)
+
+    class Meta:
+        db_table = "contest_exam_password_backup"
+        unique_together = (("batch", "user"),)

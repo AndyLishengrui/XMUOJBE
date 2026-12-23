@@ -1,5 +1,6 @@
 import copy
 import io
+import logging
 import os
 import zipfile
 from ipaddress import ip_network
@@ -21,12 +22,17 @@ from utils.cache import cache
 from utils.constants import CacheKey, ContestRuleType, ContestStatus
 from utils.shortcuts import rand_str
 from utils.tasks import delete_files
-from ..models import Contest, ContestAnnouncement, ACMContestRank, OIContestRank, ContestParticipation
+from .. import exam_password as exam_pw
+from ..models import (Contest, ContestAnnouncement, ACMContestRank, OIContestRank,
+                      ContestParticipation, ContestExamPasswordPolicy,
+                      ExamPasswordBatch)
 from ..rank_utils import compute_oi_finish_times
 from ..serializers import (ContestAnnouncementSerializer, ContestAdminSerializer,
                            CreateConetestSeriaizer, CreateContestAnnouncementSerializer,
                            EditConetestSeriaizer, EditContestAnnouncementSerializer,
                            ACMContesHelperSerializer, )
+
+logger = logging.getLogger(__name__)
 
 
 # 后台比赛列表「点表头排序」允许的字段白名单（?ordering=start_time / -start_time …）。
@@ -133,6 +139,13 @@ class ContestAPI(APIView):
             setattr(contest, k, v)
         contest.save()
         cache.delete(ACTIVE_EXAM_CACHE_KEY)
+        # 老师关掉考试模式 / 取消可见 / 把 end_time 改到过去 → 立即还原考试密码
+        try:
+            exam_pw.restore_if_window_closed(contest, actor=request.user,
+                                             reason="contest_edit")
+        except Exception:
+            logger.exception("exam_password restore on contest edit failed contest=%s",
+                             contest.id)
         return self.success(ContestAdminSerializer(contest).data)
 
     def get(self, request):
@@ -199,6 +212,13 @@ class ContestAPI(APIView):
         cache_key = f"{CacheKey.contest_rank_cache}:{contest.id}"
 
         if hard_delete:
+            # 硬删除会级联删掉备份表；先把生效中的考试密码还原，避免学生密码被永久留在考试密码上
+            if exam_pw.active_batch(contest):
+                try:
+                    exam_pw.restore(contest, actor=request.user, reason="contest_delete")
+                except Exception:
+                    logger.exception("exam_password restore before delete failed contest=%s",
+                                     contest.id)
             # Running contest data is still being mutated by submissions and rank updates.
             if contest.status == ContestStatus.CONTEST_UNDERWAY:
                 return self.error("Running contest cannot be hard deleted")
@@ -230,6 +250,11 @@ class ContestAPI(APIView):
         if contest.visible:
             contest.visible = False
             contest.save(update_fields=["visible"])
+        try:
+            exam_pw.restore_if_window_closed(contest, actor=request.user,
+                                             reason="contest_delete")
+        except Exception:
+            logger.exception("exam_password restore on delete failed contest=%s", contest.id)
         cache.delete(cache_key)
         return self.success({"id": contest.id, "mode": "soft", "visible": contest.visible})
 
@@ -704,6 +729,147 @@ class ExamDashboardAPI(APIView):
             "status_filter": status_filter,
             "rows": rows, "total": total, "page": page, "limit": limit,
         })
+
+
+class ExamPasswordAPI(APIView):
+    """考试密码状态 / 配置（考试看板「考试密码」面板，2026-12-23）。
+
+    权限与考试看板一致：管理员 + 比赛创建者（或超管）。
+    """
+
+    def get(self, request):
+        contest_id = request.GET.get("contest_id")
+        if not contest_id:
+            return self.error("Parameter error, contest_id is required")
+        try:
+            contest = Contest.objects.get(id=contest_id)
+            ensure_created_by(contest, request.user)
+        except Contest.DoesNotExist:
+            return self.error("Contest does not exist")
+        return self.success(exam_pw.get_status(contest))
+
+
+class ExamPasswordSaveAPI(APIView):
+    def post(self, request):
+        data = request.data
+        contest_id = data.get("contest_id")
+        if not contest_id:
+            return self.error("Parameter error, contest_id is required")
+        try:
+            contest = Contest.objects.get(id=contest_id)
+            ensure_created_by(contest, request.user)
+        except Contest.DoesNotExist:
+            return self.error("Contest does not exist")
+        if not contest.is_exam:
+            return self.error("仅考试模式的比赛可以使用考试密码重置")
+        if exam_pw.active_batch(contest):
+            return self.error("本场考试已重置密码且处于生效中，请先「立即还原」后再修改设置")
+
+        enabled = bool(data.get("enabled"))
+        delay = data.get("delay_minutes", exam_pw.DEFAULT_DELAY_MINUTES)
+        rule = data.get("rule") or exam_pw.DEFAULT_RULE
+        template = data.get("template") or ""
+        suffix = data.get("suffix")
+        if suffix is None:
+            suffix = exam_pw.DEFAULT_SUFFIX
+        err = exam_pw.validate_policy(delay, rule, suffix, template, contest)
+        if err:
+            return self.error(err)
+        if enabled and not exam_pw.roster_usernames(contest):
+            return self.error("考试名单为空，无法启用考试密码自动重置")
+
+        policy, _ = ContestExamPasswordPolicy.objects.get_or_create(contest=contest)
+        policy.enabled = enabled
+        policy.delay_minutes = int(delay)
+        policy.rule = rule
+        policy.template = (str(template)
+                           if rule == ContestExamPasswordPolicy.RULE_CUSTOM else "")
+        policy.suffix = str(suffix)
+        policy.updated_by = request.user
+        policy.save()
+        return self.success(exam_pw.get_status(contest))
+
+
+class ExamPasswordResetNowAPI(APIView):
+    def post(self, request):
+        contest_id = request.data.get("contest_id")
+        if not contest_id:
+            return self.error("Parameter error, contest_id is required")
+        try:
+            contest = Contest.objects.get(id=contest_id)
+            ensure_created_by(contest, request.user)
+        except Contest.DoesNotExist:
+            return self.error("Contest does not exist")
+        if not contest.is_exam:
+            return self.error("仅考试模式的比赛可以使用考试密码重置")
+        if not exam_pw.contest_window_open(contest):
+            return self.error("当前不在考试进行窗口内，不能重置考试密码")
+        if not exam_pw.roster_usernames(contest):
+            return self.error("考试名单为空，无法重置")
+        result = exam_pw.apply_reset(
+            contest, trigger=ExamPasswordBatch.TRIGGER_MANUAL, actor=request.user)
+        return self.success({"result": result, "status": exam_pw.get_status(contest)})
+
+
+class ExamPasswordRestoreNowAPI(APIView):
+    def post(self, request):
+        contest_id = request.data.get("contest_id")
+        if not contest_id:
+            return self.error("Parameter error, contest_id is required")
+        try:
+            contest = Contest.objects.get(id=contest_id)
+            ensure_created_by(contest, request.user)
+        except Contest.DoesNotExist:
+            return self.error("Contest does not exist")
+        result = exam_pw.restore(contest, actor=request.user, reason="manual")
+        # 手动还原 = 取消本场考试密码：同时关闭自动重置，避免 cron 下一分钟又重置回去
+        if result["batch_id"]:
+            ContestExamPasswordPolicy.objects.filter(contest=contest).update(enabled=False)
+        return self.success({"result": result, "status": exam_pw.get_status(contest)})
+
+
+class ExamPasswordExportAPI(APIView):
+    def get(self, request):
+        contest_id = request.GET.get("contest_id")
+        if not contest_id:
+            return self.error("Parameter error, contest_id is required")
+        try:
+            contest = Contest.objects.get(id=contest_id)
+            ensure_created_by(contest, request.user)
+        except Contest.DoesNotExist:
+            return self.error("Contest does not exist")
+        rows, config = exam_pw.export_rows(contest)
+        if not rows:
+            return self.error("考试名单为空，无法导出密码表")
+        has_policy = ContestExamPasswordPolicy.objects.filter(
+            contest=contest, enabled=True).exists()
+        has_batch = ExamPasswordBatch.objects.filter(contest=contest).exists()
+        if not (has_policy or has_batch):
+            return self.error("尚未启用或重置考试密码，无法导出密码表")
+
+        out = io.BytesIO()
+        workbook = xlsxwriter.Workbook(out)
+        bold = workbook.add_format({"bold": True})
+        sheet = workbook.add_worksheet("考试密码")
+        headers = ["学号", "姓名", "考试密码", "备注"]
+        for col, title in enumerate(headers):
+            sheet.write(0, col, title, bold)
+        for index, row in enumerate(rows, start=1):
+            sheet.write(index, 0, row["username"])
+            sheet.write(index, 1, row["real_name"] or "")
+            sheet.write(index, 2, row["password"])
+            sheet.write(index, 3, row["note"] or "")
+        sheet.set_column(0, 0, 20)
+        sheet.set_column(1, 1, 12)
+        sheet.set_column(2, 2, 22)
+        sheet.set_column(3, 3, 20)
+        workbook.close()
+        response = HttpResponse(
+            out.getvalue(),
+            content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+        response["Content-Disposition"] = (
+            "attachment; filename=exam-passwords-%s.xlsx" % contest.id)
+        return response
 
 
 class ContestTeacherListAPI(APIView):
