@@ -161,9 +161,11 @@ class CheckTFARequiredAPI(CSRFExemptAPIView):
         return self.success({"result": result})
 
 
-LOGIN_FAIL_USER_LIMIT = 6
-LOGIN_FAIL_IP_LIMIT = 120
-LOGIN_FAIL_TTL = 15 * 60
+LOGIN_FAIL_USER_LIMIT = 10
+LOGIN_FAIL_IP_LIMIT = 600
+LOGIN_FAIL_TTL = 60
+# 考试期间暂时关闭登录失败锁定（2026-12-23）
+LOGIN_FAIL_LOCK_ENABLED = False
 
 
 class UserLoginAPI(CSRFExemptAPIView):
@@ -195,7 +197,8 @@ class UserLoginAPI(CSRFExemptAPIView):
         ip = getattr(request, "ip", "") or request.META.get("REMOTE_ADDR", "")
         user_key = "login_fail:user:%s" % username.lower()
         ip_key = "login_fail:ip:%s" % ip
-        if (self._fail_count(user_key) >= LOGIN_FAIL_USER_LIMIT or
+        if LOGIN_FAIL_LOCK_ENABLED and (
+                self._fail_count(user_key) >= LOGIN_FAIL_USER_LIMIT or
                 self._fail_count(ip_key) >= LOGIN_FAIL_IP_LIMIT):
             return self.error("登录失败次数过多，请 15 分钟后再试")
         user = auth.authenticate(username=username, password=data["password"])
