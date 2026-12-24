@@ -283,7 +283,7 @@ class ExamLockMiddlewareTest(APITestCase):
         self.assertSuccess(resp)
 
     # ------------------------------------------------------------------
-    # 考试静默窗口（2026-12-24）：开考前 1 小时 ~ 结束，全站提示/题解关闭
+    # 考试静默窗口（2026-12-24）：开考前 1 小时 ~ 考试结束后 30 分钟，全站提示/题解关闭
     # ------------------------------------------------------------------
     def _set_exam_window(self, start_delta, end_delta, visible=True):
         self.exam.start_time = now() + start_delta
@@ -308,7 +308,15 @@ class ExamLockMiddlewareTest(APITestCase):
         self._set_exam_window(timedelta(hours=2), timedelta(hours=3))
         self.assertFalse(is_content_blackout())
 
-        # 已结束 → 未静默
+        # 刚结束 10 分钟 → 仍在 30 分钟宽限内，继续静默
+        self._set_exam_window(timedelta(hours=-2), timedelta(minutes=-10))
+        self.assertTrue(is_content_blackout())
+
+        # 结束 40 分钟（超过 30 分钟宽限）→ 未静默
+        self._set_exam_window(timedelta(hours=-3), timedelta(minutes=-40))
+        self.assertFalse(is_content_blackout())
+
+        # 已结束很久 → 未静默
         self._set_exam_window(timedelta(hours=-3), timedelta(hours=-1))
         self.assertFalse(is_content_blackout())
 

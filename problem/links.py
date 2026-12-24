@@ -181,7 +181,7 @@ def user_can_always_see(user, problem=None):
 
 
 def content_blackout_active():
-    """考试静默窗口（开考前 1 小时 ~ 考试结束）内全站关闭提示/题解。"""
+    """考试静默窗口（开考前 1 小时 ~ 考试结束后 30 分钟）内全站关闭提示/题解。"""
     try:
         from account.exam_lock import is_content_blackout
         return is_content_blackout()

@@ -14,7 +14,8 @@ allowed_ip_ranges 封（需配置）。
 - exam_global=True → 全站锁定，锁所有非管理员（仅超级管理员可开）。
 
 状态缓存 10 秒；考试结束后自动失效，无需人工开关。
-紧急关闭：后台把 end_time 改到过去，或取消 is_exam，≤10 秒生效。
+紧急关闭：后台取消 is_exam 或设为不可见，≤10 秒生效
+（静默窗口在考试结束后还有 30 分钟宽限，只把 end_time 改到过去不会立刻恢复提示/题解）。
 """
 
 import ipaddress
@@ -26,10 +27,12 @@ from django.utils.timezone import now
 ACTIVE_EXAM_CACHE_KEY = "exam_lock:active_exams"
 ACTIVE_EXAM_CACHE_SECONDS = 10
 
-# 考试静默窗口（2026-12-24）：is_exam 比赛开考前 1 小时 ~ 结束期间，
+# 考试静默窗口（2026-12-24）：is_exam 比赛开考前 1 小时 ~ 考试结束后 30 分钟，
 # 全站关闭题目提示（hint）与题解中心（/tc/），防止学生提前打开题解。
+# 结束后的 30 分钟宽限：防止考完的学生把题解传给仍在答题（被延时）的同学。
 CONTENT_BLACKOUT_CACHE_KEY = "exam_lock:content_blackout"
 CONTENT_BLACKOUT_LEAD = timedelta(hours=1)
+CONTENT_BLACKOUT_GRACE = timedelta(minutes=30)
 
 # 被锁定的用户（以及考试期间的所有匿名请求）仍允许的通用 API。
 # 注意：contest / submission / run_code 这些还要额外校验是不是本场考试。
@@ -100,8 +103,8 @@ def get_active_exam_ids():
 def get_content_blackout_exams():
     """当前处于「提示/题解关闭」窗口的考试（带 10 秒缓存）。
 
-    窗口 = is_exam=True 且 visible，start_time - 1h <= now <= end_time。
-    开考前 1 小时即生效，考试结束自动解除；与名单无关（全站统一关闭）。
+    窗口 = is_exam=True 且 visible，start_time - 1h <= now <= end_time + 30min。
+    开考前 1 小时即生效，考试结束后 30 分钟自动解除；与名单无关（全站统一关闭）。
     """
     cached = cache.get(CONTENT_BLACKOUT_CACHE_KEY)
     if cached is not None:
@@ -114,7 +117,7 @@ def get_content_blackout_exams():
             is_exam=True,
             visible=True,
             start_time__lte=t + CONTENT_BLACKOUT_LEAD,
-            end_time__gte=t,
+            end_time__gte=t - CONTENT_BLACKOUT_GRACE,
         ).order_by("start_time").only("id", "title", "start_time", "end_time")
     )
     rows = [{
@@ -129,7 +132,7 @@ def get_content_blackout_exams():
 
 
 def is_content_blackout():
-    """当前是否处于考试静默窗口（开考前 1 小时 ~ 考试结束）。"""
+    """当前是否处于考试静默窗口（开考前 1 小时 ~ 考试结束后 30 分钟）。"""
     return bool(get_content_blackout_exams())
 
 
