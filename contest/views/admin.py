@@ -23,6 +23,8 @@ from utils.constants import CacheKey, ContestRuleType, ContestStatus
 from utils.shortcuts import rand_str
 from utils.tasks import delete_files
 from .. import exam_password as exam_pw
+from ..exam_classes import (dashboard_access, get_exam_classes, parse_roster,
+                            teacher_exam_contest_ids)
 from ..models import (Contest, ContestAnnouncement, ACMContestRank, OIContestRank,
                       ContestParticipation, ContestExamPasswordPolicy,
                       ExamPasswordBatch)
@@ -163,7 +165,13 @@ class ContestAPI(APIView):
         contests = Contest.objects.select_related(
             'created_by', 'created_by__userprofile').all().order_by("-create_time")
         if request.user.is_admin():
-            contests = contests.filter(created_by=request.user)
+            # 任课老师：除了自己创建的，还能看到「我教的班级」的考试（只读看板入口）
+            teacher_ids = teacher_exam_contest_ids(request.user)
+            if teacher_ids:
+                contests = contests.filter(
+                    Q(created_by=request.user) | Q(id__in=teacher_ids)).distinct()
+            else:
+                contests = contests.filter(created_by=request.user)
 
         keyword = request.GET.get("keyword")
         if keyword:
@@ -196,7 +204,16 @@ class ContestAPI(APIView):
                 # 末尾补 id：时间/姓名相同的行之间顺序确定，翻页不会重复或漏行。
                 contests = contests.order_by(
                     *[("-" if desc else "") + field for field in fields], "id")
-        return self.success(self.paginate_data(request, contests, ContestAdminSerializer))
+        data = self.paginate_data(request, contests, ContestAdminSerializer)
+        page_ids = [row["id"] for row in data["results"]]
+        owner_map = dict(Contest.objects.filter(id__in=page_ids)
+                         .values_list("id", "created_by_id"))
+        for row in data["results"]:
+            # 前端据此隐藏「编辑/删除/下载」等管理按钮（任课老师只读看板）
+            row["can_manage"] = bool(
+                request.user.is_super_admin()
+                or owner_map.get(row["id"]) == request.user.id)
+        return self.success(data)
 
     def delete(self, request):
         contest_id = request.GET.get("id")
@@ -270,6 +287,12 @@ class ExamDashboardAPI(APIView):
     - 同 IP 检测：名单内多名考生共用 IP → 「疑似同网络」，只提示不下结论；
     - 名单外提交：复核考试期间不在名单里的账号也提交过的情况（v1.1 前存在）；
     - 状态筛选 / 白名单排序 / IP 搜索 / xlsx 导出（CST）。
+
+    2026-12-24 升级：任课老师 / 教学班维度 + 老师只读本班
+    - 班级归属见 contest/exam_classes.py（显式绑定优先，否则按名单 ∩ 教学班自动推断）；
+    - 比赛创建者/超管：全部学生，可按 class_id / teacher_id 筛选，可管理；
+    - 关联班级的任课老师：只读，仅本班学生；统计/同 IP/分页/导出都按可见范围计算；
+    - 同 IP 只在可见范围内配对，不泄露别班学生；名单外提交仅创建者/超管（未筛选时）可见。
     """
 
     STATUS_LABELS = {
@@ -294,8 +317,8 @@ class ExamDashboardAPI(APIView):
         workbook = xlsxwriter.Workbook(out)
         bold = workbook.add_format({"bold": True})
         sheet = workbook.add_worksheet("考试看板")
-        headers = ["学号", "姓名", "状态", "首次 IP", "最近 IP", "IP 数", "同 IP 考生",
-                   "进入次数", "提交数", "AC 数", "总分",
+        headers = ["学号", "姓名", "班级", "任课老师", "状态", "首次 IP", "最近 IP", "IP 数",
+                   "同 IP 考生", "进入次数", "提交数", "AC 数", "总分",
                    "完成时间(CST)", "用时(分钟)",
                    "首次进入(CST)", "最近进入(CST)", "首次提交(CST)", "最近提交(CST)", "最后活动(CST)"]
         for col, title in enumerate(headers):
@@ -305,6 +328,7 @@ class ExamDashboardAPI(APIView):
                                for s in row["shared_ip_with"])
             values = [
                 row["username"], row["real_name"] or "",
+                row.get("class_names") or "未分班", row.get("teacher_names") or "",
                 self.STATUS_LABELS.get(row["status"], row["status"]),
                 row["first_ip"] or "", row["last_ip"] or "",
                 row["distinct_ip_count"], shared, row["enter_count"],
@@ -319,10 +343,12 @@ class ExamDashboardAPI(APIView):
                 sheet.write(index, col, value)
         sheet.set_column(0, 0, 18)
         sheet.set_column(1, 1, 12)
-        sheet.set_column(2, 2, 14)
-        sheet.set_column(3, 4, 18)
-        sheet.set_column(6, 6, 36)
-        sheet.set_column(11, 17, 20)
+        sheet.set_column(2, 2, 18)
+        sheet.set_column(3, 3, 14)
+        sheet.set_column(4, 4, 14)
+        sheet.set_column(5, 6, 18)
+        sheet.set_column(8, 8, 36)
+        sheet.set_column(13, 19, 20)
 
         detail = workbook.add_worksheet("异常汇总")
         line = 0
@@ -385,34 +411,130 @@ class ExamDashboardAPI(APIView):
             "attachment; filename=exam-dashboard-%s.xlsx" % contest.id
         return response
 
+    def _viewer_payload(self, request, access):
+        user = request.user
+        try:
+            real_name = user.userprofile.real_name or ""
+        except Exception:
+            real_name = ""
+        return {
+            "role": access["role"],
+            "can_manage": access["can_manage"],
+            "user_id": user.id,
+            "username": user.username,
+            "real_name": real_name,
+            "teacher_id": access.get("teacher_id"),
+            "class_ids": access["class_ids"],
+        }
+
+    def _empty_payload(self, contest, viewer, classes, filters, can_manage):
+        entered = ContestParticipation.objects.filter(contest=contest).count()
+        submitted = Submission.objects.filter(contest=contest).values("user_id").distinct().count()
+        return {
+            "contest": {"id": contest.id, "title": contest.title, "is_exam": contest.is_exam},
+            "exam_global": bool(contest.exam_global),
+            "roster_configured": False,
+            "roster_count": 0,
+            "unknown": [],
+            "summary": {"total": 0, "entered": entered, "not_entered": 0,
+                        "submitted": submitted, "unsubmitted": 0,
+                        "ac_users": 0, "avg_score": 0,
+                        "ip_changed": 0, "shared_ip_pairs": 0,
+                        "outsider_submissions": submitted if can_manage else 0},
+            "anomalies": {"ip_changed": [], "shared_ips": [], "outsiders": []},
+            "rows": [], "total": 0, "page": 1, "limit": 50,
+            "viewer": viewer,
+            "classes": classes,
+            "can_manage": can_manage,
+            "unassigned_count": 0,
+            "filters": filters,
+        }
+
     def get(self, request):
         contest_id = request.GET.get("contest_id")
         if not contest_id:
             return self.error("Parameter error, contest_id is required")
         try:
             contest = Contest.objects.get(id=contest_id)
-            ensure_created_by(contest, request.user)
         except Contest.DoesNotExist:
             return self.error("Contest does not exist")
 
-        roster = [str(u).strip() for u in (contest.exam_users or []) if str(u).strip()]
+        roster = parse_roster(contest)
+        classes, user_classes, classes_bound = get_exam_classes(contest, roster)
+        access = dashboard_access(contest, request.user, classes)
+        if access is None:
+            return self.error("Contest does not exist")
+
+        role = access["role"]
+        can_manage = access["can_manage"]
+        allowed_class_ids = set(access["class_ids"])
+        visible_classes = classes if role == "owner" else [
+            c for c in classes if c["id"] in allowed_class_ids]
+        viewer = self._viewer_payload(request, access)
+
+        # ── 筛选参数校验（后端强制，防止越权查别班） ──────────────────
+        class_filter = (request.GET.get("class_id") or "").strip()
+        teacher_filter = (request.GET.get("teacher_id") or "").strip()
+        selected_class_id = None
+        selected_teacher_id = None
+        selected_class_ids = None
+        unassigned_mode = False
+        owner_filter_active = False
+
+        if role == "owner":
+            all_class_ids = {c["id"] for c in classes}
+            if class_filter:
+                if class_filter in ("unassigned", "none"):
+                    unassigned_mode = True
+                else:
+                    try:
+                        cid = int(class_filter)
+                    except (TypeError, ValueError):
+                        return self.error("班级不存在")
+                    if cid not in all_class_ids:
+                        return self.error("班级不存在")
+                    selected_class_id = cid
+                    selected_class_ids = {cid}
+            if teacher_filter:
+                try:
+                    tid = int(teacher_filter)
+                except (TypeError, ValueError):
+                    return self.error("任课老师不存在")
+                t_ids = {c["id"] for c in classes if c["teacher_id"] == tid}
+                if not t_ids:
+                    return self.error("任课老师不存在")
+                selected_teacher_id = tid
+                selected_class_ids = t_ids if selected_class_ids is None \
+                    else (selected_class_ids & t_ids)
+            owner_filter_active = bool(class_filter or teacher_filter)
+            if unassigned_mode and selected_class_ids is not None:
+                selected_class_ids = set()
+        else:
+            selected_teacher_id = request.user.id
+            if teacher_filter and teacher_filter != str(request.user.id):
+                return self.error("无权限查看该教师")
+            if class_filter:
+                if class_filter in ("unassigned", "none"):
+                    return self.error("无权限查看未分班学生")
+                try:
+                    cid = int(class_filter)
+                except (TypeError, ValueError):
+                    return self.error("无权限查看该班级")
+                if cid not in allowed_class_ids:
+                    return self.error("无权限查看该班级")
+                selected_class_id = cid
+                selected_class_ids = {cid}
+            else:
+                selected_class_ids = set(allowed_class_ids)
+
+        filters = {
+            "class_id": "unassigned" if unassigned_mode else selected_class_id,
+            "teacher_id": selected_teacher_id,
+        }
+
         if not roster:
-            entered = ContestParticipation.objects.filter(contest=contest).count()
-            submitted = Submission.objects.filter(contest=contest).values("user_id").distinct().count()
-            return self.success({
-                "contest": {"id": contest.id, "title": contest.title, "is_exam": contest.is_exam},
-                "exam_global": bool(contest.exam_global),
-                "roster_configured": False,
-                "roster_count": 0,
-                "unknown": [],
-                "summary": {"total": 0, "entered": entered, "not_entered": 0,
-                            "submitted": submitted, "unsubmitted": 0,
-                            "ac_users": 0, "avg_score": 0,
-                            "ip_changed": 0, "shared_ip_pairs": 0,
-                            "outsider_submissions": submitted},
-                "anomalies": {"ip_changed": [], "shared_ips": [], "outsiders": []},
-                "rows": [], "total": 0, "page": 1, "limit": 50,
-            })
+            return self.success(self._empty_payload(
+                contest, viewer, visible_classes, filters, can_manage))
 
         users = list(User.objects.filter(username__in=roster)
                      .select_related("userprofile").order_by("username"))
@@ -466,6 +588,7 @@ class ExamDashboardAPI(APIView):
         is_oi = contest.rule_type == ContestRuleType.OI
         finish_info = compute_oi_finish_times(contest) if is_oi else {}
 
+        class_by_id = {c["id"]: c for c in classes}
         all_rows = []
         for u in users:
             part = parts.get(u.id)
@@ -519,10 +642,24 @@ class ExamDashboardAPI(APIView):
                 real_name = ""
 
             finish = finish_info.get(u.id) if is_oi else None
+
+            row_class_ids = user_classes.get(u.username, [])
+            row_class_objs = [class_by_id[cid] for cid in row_class_ids
+                              if cid in class_by_id]
             all_rows.append({
                 "user_id": u.id,
                 "username": u.username,
                 "real_name": real_name,
+                "classes": [{
+                    "id": c["id"],
+                    "name": c["name"],
+                    "teacher_id": c["teacher_id"],
+                    "teacher_username": c["teacher_username"],
+                    "teacher_real_name": c["teacher_real_name"],
+                } for c in row_class_objs],
+                "class_names": "；".join(c["name"] for c in row_class_objs),
+                "teacher_names": "；".join(
+                    c["teacher_real_name"] or c["teacher_username"] for c in row_class_objs),
                 "status": status,
                 "first_ip": first_ip,
                 "last_ip": last_ip,
@@ -543,9 +680,22 @@ class ExamDashboardAPI(APIView):
                 "last_activity": last_activity,
             })
 
-        # 同 IP：IP → 名单内使用它的考生。只提示「疑似同网络」，不作作弊结论。
+        # ── 按班级/老师权限裁剪（所有统计、同 IP、导出都只在可见范围内） ──
+        def row_in_scope(row):
+            row_cids = user_classes.get(row["username"], [])
+            if role == "teacher":
+                return any(cid in selected_class_ids for cid in row_cids)
+            if unassigned_mode:
+                return not row_cids
+            if selected_class_ids is not None:
+                return any(cid in selected_class_ids for cid in row_cids)
+            return True
+
+        scoped_rows = [r for r in all_rows if row_in_scope(r)]
+
+        # 同 IP：IP → 可见范围内使用它的考生。只提示「疑似同网络」，不作作弊结论。
         ip_users = {}
-        for row in all_rows:
+        for row in scoped_rows:
             for ip in row["ip_list"]:
                 ip_users.setdefault(ip, []).append(row)
         pairs = set()
@@ -554,7 +704,7 @@ class ExamDashboardAPI(APIView):
             for i in range(len(usernames)):
                 for j in range(i + 1, len(usernames)):
                     pairs.add((usernames[i], usernames[j]))
-        for row in all_rows:
+        for row in scoped_rows:
             seen, shared = set(), []
             for ip in row["ip_list"]:
                 for other in ip_users[ip]:
@@ -570,35 +720,38 @@ class ExamDashboardAPI(APIView):
             row["shared_ip_with"] = shared[:5]
 
         # 名单外提交（v1.1 起已禁止名单外进入，这里用于复核历史场次）。
-        outsider_rows = list(
-            Submission.objects.filter(contest=contest)
-            .exclude(user_id__in=user_ids)
-            .exclude(user_id__in=User.objects.filter(
-                admin_type__in=[AdminType.ADMIN, AdminType.SUPER_ADMIN]).values("id"))
-            .values("username")
-            .annotate(cnt=Count("id"), first=Min("create_time"), last=Max("create_time"))
-            .order_by("-cnt"))
-        outsider_names = [o["username"] for o in outsider_rows if o["username"]]
-        outsider_profiles = {
-            item["username"]: item["userprofile__real_name"] or ""
-            for item in User.objects.filter(username__in=outsider_names)
-            .values("username", "userprofile__real_name")
-        }
-        outsiders = [{
-            "username": o["username"],
-            "real_name": outsider_profiles.get(o["username"], ""),
-            "submission_count": o["cnt"],
-            "first_submit_time": self._iso(o["first"]),
-            "last_submit_time": self._iso(o["last"]),
-            "_first": o["first"],
-            "_last": o["last"],
-        } for o in outsider_rows if o["username"]]
+        # 仅创建者/超管在「全部」视图可见；老师/筛选视图不下发（无法归属班级）。
+        outsider_rows, outsiders = [], []
+        if role == "owner" and not owner_filter_active:
+            outsider_rows = list(
+                Submission.objects.filter(contest=contest)
+                .exclude(user_id__in=user_ids)
+                .exclude(user_id__in=User.objects.filter(
+                    admin_type__in=[AdminType.ADMIN, AdminType.SUPER_ADMIN]).values("id"))
+                .values("username")
+                .annotate(cnt=Count("id"), first=Min("create_time"), last=Max("create_time"))
+                .order_by("-cnt"))
+            outsider_names = [o["username"] for o in outsider_rows if o["username"]]
+            outsider_profiles = {
+                item["username"]: item["userprofile__real_name"] or ""
+                for item in User.objects.filter(username__in=outsider_names)
+                .values("username", "userprofile__real_name")
+            }
+            outsiders = [{
+                "username": o["username"],
+                "real_name": outsider_profiles.get(o["username"], ""),
+                "submission_count": o["cnt"],
+                "first_submit_time": self._iso(o["first"]),
+                "last_submit_time": self._iso(o["last"]),
+                "_first": o["first"],
+                "_last": o["last"],
+            } for o in outsider_rows if o["username"]]
 
         anomalies = {
             "ip_changed": [{
                 "username": r["username"], "real_name": r["real_name"],
                 "ip_list": r["ip_list"],
-            } for r in all_rows if r["ip_changed"]],
+            } for r in scoped_rows if r["ip_changed"]],
             "shared_ips": [{
                 "ip": ip,
                 "users": [{
@@ -615,7 +768,7 @@ class ExamDashboardAPI(APIView):
         status_filter = (request.GET.get("status") or "").strip()
         sort = (request.GET.get("sort") or "score").strip()
 
-        filtered = all_rows
+        filtered = scoped_rows
         if keyword:
             filtered = [
                 r for r in filtered
@@ -665,20 +818,20 @@ class ExamDashboardAPI(APIView):
         else:
             filtered.sort(key=lambda r: (-r["accepted_count"], -r["total_score"], r["username"]))
 
-        entered = sum(1 for r in all_rows if r["status"] in ("entered", "submitted"))
-        submitted = sum(1 for r in all_rows if r["submission_count"] > 0)
-        ac_users = sum(1 for r in all_rows if r["accepted_count"] > 0)
-        avg_score = round(sum(r["total_score"] or 0 for r in all_rows) / len(all_rows), 2) \
-            if all_rows else 0
+        entered = sum(1 for r in scoped_rows if r["status"] in ("entered", "submitted"))
+        submitted = sum(1 for r in scoped_rows if r["submission_count"] > 0)
+        ac_users = sum(1 for r in scoped_rows if r["accepted_count"] > 0)
+        avg_score = round(sum(r["total_score"] or 0 for r in scoped_rows) / len(scoped_rows), 2) \
+            if scoped_rows else 0
         summary = {
-            "total": len(all_rows),
+            "total": len(scoped_rows),
             "entered": entered,
-            "not_entered": len(all_rows) - entered,
+            "not_entered": len(scoped_rows) - entered,
             "submitted": submitted,
-            "unsubmitted": len(all_rows) - submitted,
+            "unsubmitted": len(scoped_rows) - submitted,
             "ac_users": ac_users,
             "avg_score": avg_score,
-            "ip_changed": sum(1 for r in all_rows if r["ip_changed"]),
+            "ip_changed": sum(1 for r in scoped_rows if r["ip_changed"]),
             "shared_ip_pairs": len(pairs),
             "outsider_submissions": sum(o["submission_count"] for o in outsiders),
         }
@@ -698,6 +851,9 @@ class ExamDashboardAPI(APIView):
             return {
                 "username": r["username"],
                 "real_name": r["real_name"],
+                "classes": r["classes"],
+                "class_names": r["class_names"],
+                "teacher_names": r["teacher_names"],
                 "status": r["status"],
                 "first_ip": r["first_ip"],
                 "last_ip": r["last_ip"],
@@ -719,6 +875,8 @@ class ExamDashboardAPI(APIView):
             }
 
         rows = [public_row(r) for r in filtered[start:start + limit]]
+        unassigned_count = len([r for r in all_rows if not r["classes"]]) \
+            if role == "owner" else 0
         return self.success({
             "contest": {"id": contest.id, "title": contest.title, "is_exam": contest.is_exam},
             "exam_global": bool(contest.exam_global),
@@ -730,8 +888,13 @@ class ExamDashboardAPI(APIView):
             "sort": sort,
             "status_filter": status_filter,
             "rows": rows, "total": total, "page": page, "limit": limit,
+            "viewer": viewer,
+            "classes": visible_classes,
+            "classes_bound": classes_bound,
+            "can_manage": can_manage,
+            "unassigned_count": unassigned_count,
+            "filters": filters,
         })
-
 
 class ExamPasswordAPI(APIView):
     """考试密码状态 / 配置（考试看板「考试密码」面板，2026-12-23）。

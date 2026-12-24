@@ -161,3 +161,25 @@ Phase 2（心跳/在线/切屏/座位图）仍未做。
 - 单测 **12/12**（新增 2 条并列排序用例）；528 实测看板顺序与排名页（剔除名单外 2 人）
   **逐位一致**，甘新正 13.2 分钟第 1。
 - 最终 admin 资产：index `6e88836a…` / js `676db62c…` / css `ca788ced…`。
+
+## 任课老师 / 教学班维度（2026-12-24 上线）
+
+背景：多班级期末考试共用一场比赛时，看板只能按整场名单看，且只有创建者/超管能打开。
+现在支持按任课老师/班级查看，并让任课老师只读查看自己的班级。
+
+- 班级归属（`contest/exam_classes.py`）：
+  1. `Contest.teaching_classes` 非空 → 以显式绑定为准；
+  2. 为空 → 自动推断：与学生名单 `exam_users` 有交集的教学班；
+  3. 不属于任何关联班的学生标为「未分班」，仅创建者/超管可见。
+- 权限（后端强制）：
+  - 创建者/超管：`role=owner`，全部学生，可按 `class_id` / `teacher_id` 筛选（`class_id=unassigned` 查未分班），可管理（编辑/密码重置/导出）。
+  - 关联班级任课老师：`role=teacher`，只读，仅本班学生；统计卡片、同 IP、异常、分页、xlsx 导出均按本班范围计算；
+    其他班级学生、跨班同 IP、名单外提交都不下发；`can_manage=false`，前端隐藏编辑/密码面板/其他管理按钮。
+  - 其他管理员：仍返回 `Contest does not exist`。
+- 接口：`GET /api/admin/exam_dashboard?contest_id=&class_id=&teacher_id=&download=1`
+  - 响应新增 `viewer`（role/can_manage/teacher_id）、`classes`（关联班级及名单人数）、`classes_bound`、`can_manage`、`unassigned_count`、`filters`；
+  - rows 新增 `classes` / `class_names` / `teacher_names`；xlsx 主表新增「班级」「任课老师」列。
+- 后台比赛列表：任课老师在 `/admin/contest` 可以看到自己教的班级的考试（`can_manage=false`），只保留考试看板入口；
+  前端用「任课老师」标签标识，隐藏编辑/删除/下载等管理按钮。
+- 测试：`contest/tests_exam_dashboard.py` 新增 `ExamDashboardClassScopeTest`（7 条）。
+- 注意：超级管理员（如 hlzeng）按既有规则仍可看全部；c551 393 人正好按 6 个教学班分布（0 重叠）。
