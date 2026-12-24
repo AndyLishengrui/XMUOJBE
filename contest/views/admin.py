@@ -14,7 +14,7 @@ from django.http import FileResponse, HttpResponse
 from django.utils.timezone import now
 
 from account.decorators import check_contest_permission, ensure_created_by
-from account.exam_lock import ACTIVE_EXAM_CACHE_KEY
+from account.exam_lock import ACTIVE_EXAM_CACHE_KEY, CONTENT_BLACKOUT_CACHE_KEY
 from account.models import AdminType, User
 from submission.models import Submission, JudgeStatus
 from utils.api import APIView, validate_serializer
@@ -107,6 +107,7 @@ class ContestAPI(APIView):
             return self.error(err)
         contest = Contest.objects.create(**data)
         cache.delete(ACTIVE_EXAM_CACHE_KEY)
+        cache.delete(CONTENT_BLACKOUT_CACHE_KEY)
         return self.success(ContestAdminSerializer(contest).data)
 
     @validate_serializer(EditConetestSeriaizer)
@@ -139,6 +140,7 @@ class ContestAPI(APIView):
             setattr(contest, k, v)
         contest.save()
         cache.delete(ACTIVE_EXAM_CACHE_KEY)
+        cache.delete(CONTENT_BLACKOUT_CACHE_KEY)
         # 老师关掉考试模式 / 取消可见 / 把 end_time 改到过去 → 立即还原考试密码
         try:
             exam_pw.restore_if_window_closed(contest, actor=request.user,

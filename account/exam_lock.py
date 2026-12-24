@@ -18,12 +18,18 @@ allowed_ip_ranges 封（需配置）。
 """
 
 import ipaddress
+from datetime import timedelta
 
 from django.core.cache import cache
 from django.utils.timezone import now
 
 ACTIVE_EXAM_CACHE_KEY = "exam_lock:active_exams"
 ACTIVE_EXAM_CACHE_SECONDS = 10
+
+# 考试静默窗口（2026-12-24）：is_exam 比赛开考前 1 小时 ~ 结束期间，
+# 全站关闭题目提示（hint）与题解中心（/tc/），防止学生提前打开题解。
+CONTENT_BLACKOUT_CACHE_KEY = "exam_lock:content_blackout"
+CONTENT_BLACKOUT_LEAD = timedelta(hours=1)
 
 # 被锁定的用户（以及考试期间的所有匿名请求）仍允许的通用 API。
 # 注意：contest / submission / run_code 这些还要额外校验是不是本场考试。
@@ -89,6 +95,42 @@ def get_active_exams():
 
 def get_active_exam_ids():
     return [e["id"] for e in get_active_exams()]
+
+
+def get_content_blackout_exams():
+    """当前处于「提示/题解关闭」窗口的考试（带 10 秒缓存）。
+
+    窗口 = is_exam=True 且 visible，start_time - 1h <= now <= end_time。
+    开考前 1 小时即生效，考试结束自动解除；与名单无关（全站统一关闭）。
+    """
+    cached = cache.get(CONTENT_BLACKOUT_CACHE_KEY)
+    if cached is not None:
+        return cached
+    # 延迟导入，避免 Django 启动阶段的 app 循环依赖
+    from contest.models import Contest
+    t = now()
+    exams = list(
+        Contest.objects.filter(
+            is_exam=True,
+            visible=True,
+            start_time__lte=t + CONTENT_BLACKOUT_LEAD,
+            end_time__gte=t,
+        ).order_by("start_time").only("id", "title", "start_time", "end_time")
+    )
+    rows = [{
+        "id": e.id,
+        "title": e.title,
+        "start_time": e.start_time,
+        "end_time": e.end_time,
+    } for e in exams]
+    cache.set(CONTENT_BLACKOUT_CACHE_KEY, rows,
+              ACTIVE_EXAM_CACHE_SECONDS if rows else 2)
+    return rows
+
+
+def is_content_blackout():
+    """当前是否处于考试静默窗口（开考前 1 小时 ~ 考试结束）。"""
+    return bool(get_content_blackout_exams())
 
 
 def is_exam_admin(user):
@@ -218,19 +260,23 @@ def is_exam_ip(ip, exams=None):
 
 def get_exam_mode(request):
     """给前端 / WebsiteConfigAPI 用：当前考试状态 + 当前用户是否被锁。"""
+    blackout = is_content_blackout()
     exams = get_active_exams()
     if not exams:
-        return {"active": False, "locked": False}
+        return {"active": False, "locked": False,
+                "content_blackout": blackout}
     exam = get_exam_for_user(getattr(request, "user", None))
     if exam is None:
         # 有考试正在进行，但当前用户不在名单内（或其他课程学生/管理员）
-        return {"active": True, "locked": False}
+        return {"active": True, "locked": False,
+                "content_blackout": blackout}
     return {
         "active": True,
         "contest_id": exam["id"],
         "title": exam["title"],
         "end_time": exam["end_time"].isoformat() if exam["end_time"] else None,
         "locked": True,
+        "content_blackout": blackout,
     }
 
 

@@ -180,17 +180,30 @@ def user_can_always_see(user, problem=None):
     return False
 
 
+def content_blackout_active():
+    """考试静默窗口（开考前 1 小时 ~ 考试结束）内全站关闭提示/题解。"""
+    try:
+        from account.exam_lock import is_content_blackout
+        return is_content_blackout()
+    except Exception:
+        return False
+
+
 class LinksPolicy(object):
     """某个用户对某道题的链接可见性。
 
     ``contest`` 参数用于避免列表接口上的 N+1（调用方把已经取到的 contest 传进来）。
     """
 
-    def __init__(self, bypass=False, default_visible=None, contest_override=None):
+    def __init__(self, bypass=False, default_visible=None, contest_override=None,
+                 content_blackout=None):
         self.bypass = bypass
         # 每次构造策略时读一次全局设置（不缓存，后台改完立刻生效）
         self.default_visible = global_default() if default_visible is None else default_visible
         self.contest_override = contest_override
+        # 考试静默窗口：整段 hint（连同题解/讲解链接）都不下发
+        self.content_blackout = (content_blackout_active() if content_blackout is None
+                                 else bool(content_blackout))
 
     @classmethod
     def for_user(cls, user, contest=None, problem=None):
@@ -213,8 +226,12 @@ class LinksPolicy(object):
         return self.default_visible
 
     def hint(self, problem):
-        """返回该用户应该看到的 hint（隐藏时已摘掉链接）。"""
+        """返回该用户应该看到的 hint（隐藏时已摘掉链接；静默窗口整段清空）。"""
         h = problem.hint
-        if not h or self.visible(problem):
+        if not h:
+            return h
+        if self.content_blackout:
+            return ""
+        if self.visible(problem):
             return h
         return strip_problem_links(h)

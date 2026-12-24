@@ -3,7 +3,7 @@ from datetime import timedelta
 from django.core.cache import cache
 from django.utils.timezone import now
 
-from account.exam_lock import ACTIVE_EXAM_CACHE_KEY
+from account.exam_lock import ACTIVE_EXAM_CACHE_KEY, CONTENT_BLACKOUT_CACHE_KEY
 from utils.api.tests import APITestCase
 from utils.constants import ContestRuleType
 from contest.models import Contest
@@ -12,6 +12,7 @@ from contest.models import Contest
 class ExamLockMiddlewareTest(APITestCase):
     def setUp(self):
         cache.delete(ACTIVE_EXAM_CACHE_KEY)
+        cache.delete(CONTENT_BLACKOUT_CACHE_KEY)
         self.regular = self.create_user("student_lock", "student_lock_123")
         self.client.logout()
         self.admin = self.create_admin("admin_lock", "admin_lock_123", login=False)
@@ -31,15 +32,18 @@ class ExamLockMiddlewareTest(APITestCase):
         )
         # setUp 里的 client.login 可能已在考试创建前把空考试列表缓存了
         cache.delete(ACTIVE_EXAM_CACHE_KEY)
+        cache.delete(CONTENT_BLACKOUT_CACHE_KEY)
 
     def tearDown(self):
         cache.delete(ACTIVE_EXAM_CACHE_KEY)
+        cache.delete(CONTENT_BLACKOUT_CACHE_KEY)
 
     def _as_student(self):
         self.client.logout()
         self.client.login(username="student_lock", password="student_lock_123")
         # 只清考试缓存键；不要 cache.clear()（会把 session 缓存一起清掉导致登出）
         cache.delete(ACTIVE_EXAM_CACHE_KEY)
+        cache.delete(CONTENT_BLACKOUT_CACHE_KEY)
 
     def test_student_blocked_from_global_submission_list(self):
         self._as_student()
@@ -277,3 +281,94 @@ class ExamLockMiddlewareTest(APITestCase):
         cache.delete(ACTIVE_EXAM_CACHE_KEY)
         resp = self.client.get(self.reverse("problem_api"), {"limit": 20})
         self.assertSuccess(resp)
+
+    # ------------------------------------------------------------------
+    # 考试静默窗口（2026-12-24）：开考前 1 小时 ~ 结束，全站提示/题解关闭
+    # ------------------------------------------------------------------
+    def _set_exam_window(self, start_delta, end_delta, visible=True):
+        self.exam.start_time = now() + start_delta
+        self.exam.end_time = now() + end_delta
+        self.exam.visible = visible
+        self.exam.save(update_fields=["start_time", "end_time", "visible"])
+        cache.delete(ACTIVE_EXAM_CACHE_KEY)
+        cache.delete(CONTENT_BLACKOUT_CACHE_KEY)
+
+    def test_content_blackout_window(self):
+        from account.exam_lock import is_content_blackout
+
+        # setUp 的考试正在进行 → 静默中
+        cache.delete(CONTENT_BLACKOUT_CACHE_KEY)
+        self.assertTrue(is_content_blackout())
+
+        # 考前 1 小时内（还有 30 分钟）→ 已静默
+        self._set_exam_window(timedelta(minutes=30), timedelta(hours=2))
+        self.assertTrue(is_content_blackout())
+
+        # 考前 1 小时外（还有 2 小时）→ 未静默
+        self._set_exam_window(timedelta(hours=2), timedelta(hours=3))
+        self.assertFalse(is_content_blackout())
+
+        # 已结束 → 未静默
+        self._set_exam_window(timedelta(hours=-3), timedelta(hours=-1))
+        self.assertFalse(is_content_blackout())
+
+        # 隐藏的考试草稿不触发静默
+        self._set_exam_window(timedelta(minutes=30), timedelta(hours=2), visible=False)
+        self.assertFalse(is_content_blackout())
+
+    def test_website_exposes_content_blackout(self):
+        from account.exam_lock import is_content_blackout
+
+        # 考前 30 分钟：考试未开始（active=False），但静默已生效
+        self._set_exam_window(timedelta(minutes=30), timedelta(hours=2))
+        self.assertTrue(is_content_blackout())
+        resp = self.client.get(self.reverse("website_info_api"))
+        self.assertSuccess(resp)
+        mode = resp.data["data"]["exam_mode"]
+        self.assertFalse(mode["active"])
+        self.assertTrue(mode["content_blackout"])
+
+        # 进行中：同时 active + blackout
+        self._set_exam_window(timedelta(minutes=-5), timedelta(hours=1))
+        resp = self.client.get(self.reverse("website_info_api"))
+        self.assertSuccess(resp)
+        mode = resp.data["data"]["exam_mode"]
+        self.assertTrue(mode["active"])
+        self.assertTrue(mode["content_blackout"])
+
+        # 考前 2 小时：未静默
+        self._set_exam_window(timedelta(hours=2), timedelta(hours=3))
+        resp = self.client.get(self.reverse("website_info_api"))
+        self.assertSuccess(resp)
+        self.assertFalse(resp.data["data"]["exam_mode"]["content_blackout"])
+
+    def test_hint_blanked_during_content_blackout(self):
+        from copy import deepcopy
+        from problem.models import Problem
+        from problem.links import LinksPolicy
+        from submission.tests import DEFAULT_PROBLEM_DATA
+
+        data = deepcopy(DEFAULT_PROBLEM_DATA)
+        data.pop("tags", None)
+        data["_id"] = "EXAM-BLACKOUT-HINT"
+        data["hint"] = '<p>提示：注意输出格式。<a href="/tc/s/abc">参考题解</a></p>'
+        data["created_by"] = self.admin
+        problem = Problem.objects.create(**data)
+
+        # 考试进行中 → 静默：任何用户（含管理员前端视图）都拿不到 hint
+        cache.delete(CONTENT_BLACKOUT_CACHE_KEY)
+        self.assertEqual(
+            LinksPolicy.for_user(self.admin, problem=problem).hint(problem), "")
+        self.assertEqual(
+            LinksPolicy.for_user(None, problem=problem).hint(problem), "")
+
+        # 考前 1 小时外 → 恢复原文（管理员 bypass → 完整 hint 含链接）
+        self._set_exam_window(timedelta(hours=2), timedelta(hours=3))
+        hint = LinksPolicy.for_user(self.admin, problem=problem).hint(problem)
+        self.assertIn("注意输出格式", hint)
+        self.assertIn("参考题解", hint)
+
+        # 考前 30 分钟 → 再次静默
+        self._set_exam_window(timedelta(minutes=30), timedelta(hours=2))
+        self.assertEqual(
+            LinksPolicy.for_user(self.admin, problem=problem).hint(problem), "")
